@@ -1,6 +1,10 @@
 .gradle/
 build/
 app/build/
+app/libs/*.aar
+app/src/main/assets/pinyin.db
+app/src/main/assets/predict.db
+app/src/main/assets/asr/
 local.properties
 .idea/
 *.iml

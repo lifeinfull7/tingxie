@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -19,6 +20,10 @@ object CryptoStore {
 
     private const val FILE_PHRASES = "private_phrases.enc"
     private const val FILE_BLACKLIST = "sensitive_blacklist.enc"
+    private const val FILE_REPLACES = "voice_replaces.enc"
+    private const val FILE_CUSTOM_PREDICTS = "custom_predicts.enc"
+    private const val FILE_USER_FREQ = "user_word_freq.enc"
+    private const val FILE_USER_BIGRAM = "user_bigram_freq.enc"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -39,44 +44,49 @@ object CryptoStore {
     }
 
     private fun encryptAndWrite(context: Context, fileName: String, plainText: String) {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
-        val iv = cipher.iv
-        val encrypted = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
+        synchronized(this) {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            val iv = cipher.iv
+            val encrypted = cipher.doFinal(plainText.toByteArray(Charsets.UTF_8))
 
-        val payload = ByteArray(1 + iv.size + encrypted.size)
-        payload[0] = iv.size.toByte()
-        System.arraycopy(iv, 0, payload, 1, iv.size)
-        System.arraycopy(encrypted, 0, payload, 1 + iv.size, encrypted.size)
+            val payload = ByteArray(1 + iv.size + encrypted.size)
+            payload[0] = iv.size.toByte()
+            System.arraycopy(iv, 0, payload, 1, iv.size)
+            System.arraycopy(encrypted, 0, payload, 1 + iv.size, encrypted.size)
 
-        val target = File(context.filesDir, fileName)
-        val tmp = File(context.filesDir, "$fileName.tmp")
-        tmp.writeBytes(payload)
-        if (!tmp.renameTo(target)) {
-            target.writeBytes(payload)
-            tmp.delete()
+            val target = File(context.filesDir, fileName)
+            val tmp = File(context.filesDir, "$fileName.tmp")
+            tmp.writeBytes(payload)
+            if (!tmp.renameTo(target)) {
+                target.writeBytes(payload)
+                tmp.delete()
+            }
         }
     }
 
     private fun readAndDecrypt(context: Context, fileName: String): String? {
-        val file = File(context.filesDir, fileName)
-        if (!file.exists()) return null
-        return try {
-            val payload = file.readBytes()
-            if (payload.size < 3) return null
-            val ivLen = payload[0].toInt() and 0xFF
-            if (payload.size <= 1 + ivLen) return null
-            val iv = payload.copyOfRange(1, 1 + ivLen)
-            val cipherText = payload.copyOfRange(1 + ivLen, payload.size)
+        synchronized(this) {
+            val file = File(context.filesDir, fileName)
+            if (!file.exists()) return null
+            return try {
+                val payload = file.readBytes()
+                if (payload.size < 3) return null
+                val ivLen = payload[0].toInt() and 0xFF
+                if (payload.size <= 1 + ivLen) return null
+                val iv = payload.copyOfRange(1, 1 + ivLen)
+                val cipherText = payload.copyOfRange(1 + ivLen, payload.size)
 
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
-            String(cipher.doFinal(cipherText), Charsets.UTF_8)
-        } catch (_: Exception) {
-            null
+                val cipher = Cipher.getInstance(TRANSFORMATION)
+                cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+                String(cipher.doFinal(cipherText), Charsets.UTF_8)
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
+    // 1. 私有直输短语
     fun loadPhrases(context: Context): MutableList<String> {
         val json = readAndDecrypt(context, FILE_PHRASES) ?: return mutableListOf()
         return try {
@@ -95,6 +105,7 @@ object CryptoStore {
         encryptAndWrite(context, FILE_PHRASES, arr.toString())
     }
 
+    // 2. 敏感应用熔断黑名单
     fun loadBlacklist(context: Context): Set<String> {
         val json = readAndDecrypt(context, FILE_BLACKLIST)
             ?: return SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES
@@ -115,5 +126,143 @@ object CryptoStore {
         val arr = JSONArray()
         packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { arr.put(it) }
         encryptAndWrite(context, FILE_BLACKLIST, arr.toString())
+    }
+
+    // 3. 本地语音同音纠错表（每行：错词=正词）
+    fun loadVoiceReplacesRaw(context: Context): String {
+        return readAndDecrypt(context, FILE_REPLACES) ?: ""
+    }
+
+    fun saveVoiceReplacesRaw(context: Context, rawText: String) {
+        encryptAndWrite(context, FILE_REPLACES, rawText.trim())
+    }
+
+    fun loadVoiceReplacePairs(context: Context): List<Pair<String, String>> {
+        val raw = loadVoiceReplacesRaw(context)
+        if (raw.isEmpty()) return emptyList()
+        val list = ArrayList<Pair<String, String>>()
+        for (line in raw.split("\n")) {
+            val idx = line.indexOf('=')
+            if (idx > 0 && idx < line.length - 1) {
+                val from = line.substring(0, idx).trim()
+                val to = line.substring(idx + 1).trim()
+                if (from.isNotEmpty() && to.isNotEmpty()) {
+                    list.add(from to to)
+                }
+            }
+        }
+        return list.sortedByDescending { it.first.length }
+    }
+
+    // 4. 自定义下文联想扩展（每行：前词=联想1,联想2,联想3）
+    fun loadCustomPredictsRaw(context: Context): String {
+        return readAndDecrypt(context, FILE_CUSTOM_PREDICTS) ?: ""
+    }
+
+    fun saveCustomPredictsRaw(context: Context, rawText: String) {
+        encryptAndWrite(context, FILE_CUSTOM_PREDICTS, rawText.trim())
+    }
+
+    fun loadCustomPredictMap(context: Context): Map<String, List<String>> {
+        val raw = loadCustomPredictsRaw(context)
+        if (raw.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, List<String>>()
+        for (line in raw.split("\n")) {
+            val idx = line.indexOf('=')
+            if (idx > 0 && idx < line.length - 1) {
+                val prev = line.substring(0, idx).trim()
+                val nexts = line.substring(idx + 1)
+                    .split(",", "，", " ")
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
+                if (prev.isNotEmpty() && nexts.isNotEmpty()) {
+                    map[prev] = nexts
+                }
+            }
+        }
+        return map
+    }
+
+    // 5. 本地加密个人词频学习（上限 2000 条，防无限膨胀）
+    fun loadUserWordFreq(context: Context): MutableMap<String, Int> {
+        val json = readAndDecrypt(context, FILE_USER_FREQ) ?: return HashMap()
+        return try {
+            val obj = JSONObject(json)
+            val map = HashMap<String, Int>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                map[k] = obj.optInt(k, 1)
+            }
+            map
+        } catch (_: Exception) {
+            HashMap()
+        }
+    }
+
+    fun recordUserWord(context: Context, word: String) {
+        if (word.isEmpty() || word.length > 12) return
+        val map = loadUserWordFreq(context)
+        map[word] = (map[word] ?: 0) + 1
+        val trimmed = if (map.size > 2000) {
+            map.entries.sortedByDescending { it.value }.take(1500).associate { it.key to it.value }
+        } else {
+            map
+        }
+        val obj = JSONObject()
+        trimmed.forEach { (k, v) -> obj.put(k, v) }
+        encryptAndWrite(context, FILE_USER_FREQ, obj.toString())
+    }
+
+    // 6. 本地加密个人下文联想学习（prev -> {next: count}）
+    fun loadUserBigrams(context: Context): MutableMap<String, MutableMap<String, Int>> {
+        val json = readAndDecrypt(context, FILE_USER_BIGRAM) ?: return HashMap()
+        return try {
+            val root = JSONObject(json)
+            val map = HashMap<String, MutableMap<String, Int>>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val prev = keys.next()
+                val inner = root.optJSONObject(prev) ?: continue
+                val innerMap = HashMap<String, Int>()
+                val nKeys = inner.keys()
+                while (nKeys.hasNext()) {
+                    val nxt = nKeys.next()
+                    innerMap[nxt] = inner.optInt(nxt, 1)
+                }
+                map[prev] = innerMap
+            }
+            map
+        } catch (_: Exception) {
+            HashMap()
+        }
+    }
+
+    fun recordUserBigram(context: Context, prev: String, next: String) {
+        if (prev.isEmpty() || next.isEmpty() || prev.length > 8 || next.length > 10) return
+        val map = loadUserBigrams(context)
+        val inner = map.getOrPut(prev) { HashMap() }
+        inner[next] = (inner[next] ?: 0) + 1
+        if (inner.size > 40) {
+            val kept = inner.entries.sortedByDescending { it.value }.take(30)
+            inner.clear()
+            kept.forEach { inner[it.key] = it.value }
+        }
+        val root = JSONObject()
+        val entries = if (map.size > 800) map.entries.take(600) else map.entries
+        for ((p, m) in entries) {
+            val obj = JSONObject()
+            m.forEach { (n, c) -> obj.put(n, c) }
+            root.put(p, obj)
+        }
+        encryptAndWrite(context, FILE_USER_BIGRAM, root.toString())
+    }
+
+    fun clearAllLearning(context: Context) {
+        synchronized(this) {
+            File(context.filesDir, FILE_USER_FREQ).delete()
+            File(context.filesDir, FILE_USER_BIGRAM).delete()
+        }
     }
 }

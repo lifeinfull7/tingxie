@@ -1,4 +1,4 @@
-name: Build PureIME APK
+name: Build PureIME Ultimate APK
 
 on:
   push:
@@ -19,17 +19,38 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Build Full Chinese Pinyin & 30+ Prediction SQLite DBs
+        run: python3 scripts/build_dicts.py
+
+      - name: Fetch Offline SenseVoice Model & Sherpa-ONNX AAR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/fetch_asr.py
+
+      - name: Verify Zero Network Permissions in Manifest
+        run: |
+          if grep -E "INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE" app/src/main/AndroidManifest.xml | grep -v "<!--"; then
+            echo "ERROR: Network permission detected in AndroidManifest.xml!"
+            exit 1
+          fi
+          echo "OK: Strictly zero network permissions."
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
 
-      - name: Build Release APK
+      - name: Build Release APK (arm64-v8a)
         run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Upload APK Artifact
+      - name: Upload Ultimate APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PureIME-release-apk
+          name: PureIME-v2.0.0-Ultimate-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

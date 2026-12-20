@@ -1,15 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- 严格零网络权限：禁止声明 INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE -->
-    <!-- 第 2 阶段接入离线语音引擎时再取消下面这行注释 -->
-    <!-- <uses-permission android:name="android.permission.RECORD_AUDIO" /> -->
+    <!-- 严格零网络权限：无 INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE -->
+    <!-- 仅声明 1 项本地麦克风权限，专供离线 SenseVoice 语音引擎内存采集 -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:label="净音输入法"
+        android:largeHeap="true"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="false">
