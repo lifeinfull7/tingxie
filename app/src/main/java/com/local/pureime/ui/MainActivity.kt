@@ -99,8 +99,7 @@ class MainActivity : Activity() {
 
         root.addView(sectionTitle("敏感应用熔断黑名单（每行一个包名）"))
         blacklistInput = EditText(this).apply {
-            setText(CryptoStore.loadBlacklist(this@MainActivity).joinToString("
-"))
+            setText(CryptoStore.loadBlacklist(this@MainActivity).joinToString("\n"))
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 13f
             minLines = 5
@@ -116,8 +115,7 @@ class MainActivity : Activity() {
         }
         blacklistBtnRow.addView(makeActionButton("保存黑名单", "#2563EB", 1f) {
             val pkgs = blacklistInput.text.toString()
-                .split("
-", ",", " ")
+                .split("\n", ",", " ")
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
             CryptoStore.saveBlacklist(this, pkgs)
@@ -125,8 +123,7 @@ class MainActivity : Activity() {
         })
         blacklistBtnRow.addView(makeActionButton("恢复默认", "#374151", 1f) {
             CryptoStore.saveBlacklist(this, SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES)
-            blacklistInput.setText(SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES.joinToString("
-"))
+            blacklistInput.setText(SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES.joinToString("\n"))
             Toast.makeText(this, "已恢复默认银行/支付黑名单", Toast.LENGTH_SHORT).show()
         })
         root.addView(blacklistBtnRow)

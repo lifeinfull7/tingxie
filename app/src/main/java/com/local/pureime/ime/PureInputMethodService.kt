@@ -50,7 +50,7 @@ class PureInputMethodService : InputMethodService() {
     private val symbolRows = listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
         listOf("@", "#", "_", "-", "/", ":", ";", "(", ")"),
-        listOf("ABC", ".", ",", "?", "!", "'", """, "+", "DEL")
+        listOf("ABC", ".", ",", "?", "!", "'", "\"", "+", "DEL")
     )
 
     override fun onEvaluateFullscreenMode(): Boolean = false
@@ -337,8 +337,7 @@ class PureInputMethodService : InputMethodService() {
         ) {
             ic.performEditorAction(action)
         } else {
-            ic.commitText("
-", 1)
+            ic.commitText("\n", 1)
         }
     }
 
