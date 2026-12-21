@@ -86,7 +86,6 @@ object CryptoStore {
         }
     }
 
-    // 1. 私有直输短语
     fun loadPhrases(context: Context): MutableList<String> {
         val json = readAndDecrypt(context, FILE_PHRASES) ?: return mutableListOf()
         return try {
@@ -105,7 +104,6 @@ object CryptoStore {
         encryptAndWrite(context, FILE_PHRASES, arr.toString())
     }
 
-    // 2. 敏感应用熔断黑名单
     fun loadBlacklist(context: Context): Set<String> {
         val json = readAndDecrypt(context, FILE_BLACKLIST)
             ?: return SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES
@@ -128,7 +126,6 @@ object CryptoStore {
         encryptAndWrite(context, FILE_BLACKLIST, arr.toString())
     }
 
-    // 3. 本地语音同音纠错表（每行：错词=正词）
     fun loadVoiceReplacesRaw(context: Context): String {
         return readAndDecrypt(context, FILE_REPLACES) ?: ""
     }
@@ -154,7 +151,6 @@ object CryptoStore {
         return list.sortedByDescending { it.first.length }
     }
 
-    // 4. 自定义下文联想扩展（每行：前词=联想1,联想2,联想3）
     fun loadCustomPredictsRaw(context: Context): String {
         return readAndDecrypt(context, FILE_CUSTOM_PREDICTS) ?: ""
     }
@@ -184,7 +180,6 @@ object CryptoStore {
         return map
     }
 
-    // 5. 本地加密个人词频学习（上限 2000 条，防无限膨胀）
     fun loadUserWordFreq(context: Context): MutableMap<String, Int> {
         val json = readAndDecrypt(context, FILE_USER_FREQ) ?: return HashMap()
         return try {
@@ -215,7 +210,6 @@ object CryptoStore {
         encryptAndWrite(context, FILE_USER_FREQ, obj.toString())
     }
 
-    // 6. 本地加密个人下文联想学习（prev -> {next: count}）
     fun loadUserBigrams(context: Context): MutableMap<String, MutableMap<String, Int>> {
         val json = readAndDecrypt(context, FILE_USER_BIGRAM) ?: return HashMap()
         return try {

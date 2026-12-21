@@ -3,14 +3,12 @@
 在 GitHub Actions 打包阶段自动拉取：
 1. k2-fsa/sherpa-onnx 最新 Android AAR (存入 app/libs/sherpa-onnx.aar)
 2. SenseVoice-Small INT8 离线中文语音模型与 tokens.txt (存入 app/src/main/assets/asr/)
-打包完成后生成的 APK 本身严格保持零网络权限。
 """
 
 import json
 import os
 import shutil
 import subprocess
-import sys
 import tarfile
 import urllib.request
 import zipfile
@@ -59,7 +57,7 @@ def fetch_sherpa_aar():
         aar_assets = [a for a in assets if a.get("name", "").endswith(".aar")]
         if not aar_assets:
             continue
-        # 优先选择标准通用 Android AAR（排除 16kb 专用或子模块专用包）
+
         def score_asset(a):
             name = a.get("name", "").lower()
             score = 0
@@ -81,26 +79,12 @@ def fetch_sherpa_aar():
     print(f"[fetch_asr] Selected AAR: release={chosen[0]}, asset={chosen[1]}")
     download_file(chosen[2], aar_dest)
 
-    # 校验 AAR 完整性并打印关键类签名，便于排错
     with zipfile.ZipFile(aar_dest, "r") as zf:
         names = zf.namelist()
         arm64_sos = [n for n in names if "arm64-v8a" in n and n.endswith(".so")]
         print(f"[fetch_asr] AAR arm64-v8a libs: {arm64_sos}")
         if not arm64_sos:
             raise RuntimeError("Downloaded AAR does not contain arm64-v8a native libraries!")
-        if "classes.jar" in names:
-            jar_tmp = "/tmp/sherpa-classes.jar"
-            with open(jar_tmp, "wb") as jf:
-                jf.write(zf.read("classes.jar"))
-            for cls in [
-                "com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig",
-                "com.k2fsa.sherpa.onnx.OfflineModelConfig",
-                "com.k2fsa.sherpa.onnx.OfflineRecognizerConfig",
-                "com.k2fsa.sherpa.onnx.OfflineRecognizer",
-            ]:
-                res = subprocess.run(["javap", "-cp", jar_tmp, cls], capture_output=True, text=True)
-                if res.returncode == 0:
-                    print(f"--- javap {cls} ---\n{res.stdout[:1200]}")
 
 
 def fetch_sensevoice_model():
@@ -115,7 +99,6 @@ def fetch_sensevoice_model():
     if not candidates:
         raise RuntimeError("No SenseVoice .tar.bz2 model found in asr-models release")
 
-    # 优先选 int8 量化版且包含 zh 的多语/中文版（体积 ~228MB，精度几乎无损，速度快）
     def score_model(a):
         name = a.get("name", "").lower()
         s = 0

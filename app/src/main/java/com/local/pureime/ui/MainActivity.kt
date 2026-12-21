@@ -53,7 +53,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "净音输入法 · 终极离线一体版 v2.0"
+            text = "净音输入法 · 离线全中文一体版 v1.0.4"
             textSize = 20f
             setTextColor(Color.WHITE)
         })
@@ -73,7 +73,6 @@ class MainActivity : Activity() {
         }
         root.addView(dictInfoView)
 
-        // 1. 启用 / 切换 / 录音授权
         val setupRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -89,10 +88,9 @@ class MainActivity : Activity() {
         })
         root.addView(setupRow)
 
-        // 2. 现场测试区（放最上面方便装完立刻试拼音、ZML、30+联想、离线语音和熔断）
-        root.addView(sectionTitle("现场验收（试打 zml / 任意中文 / 离线语音 / 密码熔断）"))
+        root.addView(sectionTitle("现场验收（试打中文 zh/zd/zml、长按 ⌫ 加速删字、语音、密码熔断）"))
         root.addView(EditText(this).apply {
-            hint = "普通输入框：试打 zml、nihao、怎么了（横滑看30+联想）或点“语音”说话"
+            hint = "普通输入框：试打 zh、zd、zml、长按⌫疾速删字，或点“语音”说话"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             background = cardBg("#1C2028")
@@ -111,7 +109,6 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         })
 
-        // 3. 本地语音同音纠错表
         root.addView(sectionTitle("离线语音同音纠错表（每行 错词=正词，AES 加密存储）"))
         voiceReplaceInput = EditText(this).apply {
             hint = "例如：\n讯飞=讯飞\n小企鹅=小企鹅"
@@ -135,7 +132,6 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         })
 
-        // 4. 自定义下文联想扩展
         root.addView(sectionTitle("自定义下文联想置顶（每行 前词=词1,词2,词3）"))
         customPredictInput = EditText(this).apply {
             hint = "例如：\n怎么了=宝宝,老婆,媳妇,小可爱,姐姐"
@@ -159,7 +155,6 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         })
 
-        // 5. 私有短语面板管理
         root.addView(sectionTitle("私有直输短语（AES-GCM 本地加密，commitText 上屏不走剪贴板）"))
         val addRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -194,7 +189,6 @@ class MainActivity : Activity() {
         root.addView(phrasesListContainer)
         refreshPhrasesList()
 
-        // 6. 银行/敏感应用熔断黑名单
         root.addView(sectionTitle("敏感应用熔断黑名单（每行一个包名）"))
         blacklistInput = EditText(this).apply {
             setText(CryptoStore.loadBlacklist(this@MainActivity).joinToString("\n"))
@@ -226,7 +220,6 @@ class MainActivity : Activity() {
         })
         root.addView(blacklistBtnRow)
 
-        // 7. 隐私清理操作
         val dangerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(14), 0, 0)
@@ -287,9 +280,11 @@ class MainActivity : Activity() {
             val hasPredict = OfflineAssetExtractor.assetExists(this, "predict.db")
             val hasAsr = SherpaSenseVoiceEngine(this).isModelBundled()
 
+            var pErr: String? = null
             val pCount = if (hasPinyin) {
                 PinyinEngine(applicationContext).let { e ->
                     val n = e.countWords()
+                    pErr = e.lastError
                     e.close()
                     n
                 }
@@ -306,9 +301,9 @@ class MainActivity : Activity() {
             runOnUiThread {
                 dictInfoView.text = buildString {
                     append("全中文离线词库：")
-                    append(if (pCount > 0) "拼音/简拼 $pCount 词" else "未内置")
+                    append(if (pCount > 0) "拼音/简拼 $pCount 词" else "未就绪(${pErr ?: "缺失"})")
                     append(" | 下文联想 ")
-                    append(if (bCount > 0) "$bCount 条" else "未内置")
+                    append(if (bCount > 0) "$bCount 条" else "未就绪")
                     append("\n离线语音模型：")
                     append(if (hasAsr) "SenseVoice-Small INT8 已内置（纯离线）" else "未内置")
                 }

@@ -7,11 +7,6 @@ import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
-/**
- * 纯内存 16kHz PCM 离线录音器：
- * - 绝不写任何 .wav / 临时文件到存储
- * - 内置轻量能量静音检测：说话结束后静默超过 1.8 秒自动触发停止回调，或由用户手动点停
- */
 class VoiceRecorder {
 
     companion object {
@@ -80,7 +75,7 @@ class VoiceRecorder {
 
         audioRecord = recorder
         workerThread = Thread({
-            val chunk = ShortArray(1600) // 100ms 帧
+            val chunk = ShortArray(1600)
             var hasHeardSpeech = false
             var speechDurationMs = 0L
             var trailingSilenceMs = 0L
@@ -92,23 +87,31 @@ class VoiceRecorder {
                     if (read <= 0) continue
 
                     var sumSq = 0.0
+                    var reachedLimit = false
                     synchronized(lock) {
                         if (sampleCount + read > pcmBuffer.size) {
                             val newSize = minOf(MAX_SAMPLES, maxOf(pcmBuffer.size * 2, sampleCount + read))
                             if (newSize <= sampleCount) {
-                                isRecording.set(false)
-                                onAutoSilenceStop()
-                                break
+                                reachedLimit = true
+                            } else {
+                                pcmBuffer = pcmBuffer.copyOf(newSize)
                             }
-                            pcmBuffer = pcmBuffer.copyOf(newSize)
                         }
-                        val writable = minOf(read, pcmBuffer.size - sampleCount)
-                        for (i in 0 until writable) {
-                            val v = chunk[i] / 32768.0f
-                            pcmBuffer[sampleCount + i] = v
-                            sumSq += (v * v).toDouble()
+                        if (!reachedLimit) {
+                            val writable = minOf(read, pcmBuffer.size - sampleCount)
+                            for (i in 0 until writable) {
+                                val v = chunk[i] / 32768.0f
+                                pcmBuffer[sampleCount + i] = v
+                                sumSq += (v * v).toDouble()
+                            }
+                            sampleCount += writable
                         }
-                        sampleCount += writable
+                    }
+
+                    if (reachedLimit) {
+                        isRecording.set(false)
+                        onAutoSilenceStop()
+                        break
                     }
 
                     val rms = sqrt(sumSq / read).toFloat()
@@ -159,9 +162,6 @@ class VoiceRecorder {
         return true
     }
 
-    /**
-     * 停止采集并取出裁剪首尾静音后的纯内存音频，随后立刻把内部缓冲覆零销毁。
-     */
     fun stopAndTakeSamples(): FloatArray {
         isRecording.set(false)
         try {
@@ -194,7 +194,7 @@ class VoiceRecorder {
 
     private fun trimSilence(samples: FloatArray): FloatArray {
         if (samples.size < SAMPLE_RATE / 4) return FloatArray(0)
-        val win = 400 // 25ms
+        val win = 400
         var firstSpeech = -1
         var lastSpeech = -1
         var idx = 0
@@ -212,7 +212,7 @@ class VoiceRecorder {
             idx += win
         }
         if (firstSpeech < 0 || lastSpeech <= firstSpeech) return FloatArray(0)
-        val pad = SAMPLE_RATE / 5 // 首尾各留 200ms 缓冲避免切字头字尾
+        val pad = SAMPLE_RATE / 5
         val start = maxOf(0, firstSpeech - pad)
         val end = minOf(samples.size, lastSpeech + pad)
         return samples.copyOfRange(start, end)

@@ -16,20 +16,40 @@ class PinyinEngine(private val context: Context) {
     private var db: SQLiteDatabase? = null
     @Volatile
     private var userFreqCache: Map<String, Int> = emptyMap()
+    @Volatile
+    var lastError: String? = null
+        private set
 
     @Synchronized
     fun ensureOpen(): Boolean {
         if (db?.isOpen == true) return true
+        return openInternal(forceReextract = false) || openInternal(forceReextract = true)
+    }
+
+    private fun openInternal(forceReextract: Boolean): Boolean {
         return try {
-            val dbFile = OfflineAssetExtractor.ensureFile(context, "pinyin.db", "db/pinyin.db")
-            db = SQLiteDatabase.openDatabase(
+            val dbFile = OfflineAssetExtractor.ensureFile(
+                context, "pinyin.db", "db/pinyin.db", forceReextract = forceReextract
+            )
+            val opened = SQLiteDatabase.openDatabase(
                 dbFile.absolutePath,
                 null,
                 SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
             )
+            val valid = opened.rawQuery("SELECT 1 FROM words LIMIT 1", null).use { it.moveToFirst() }
+            if (!valid) {
+                opened.close()
+                OfflineAssetExtractor.invalidate(context, "db/pinyin.db")
+                lastError = "pinyin.db 词表为空"
+                return false
+            }
+            db = opened
+            lastError = null
             reloadUserFreq()
             true
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            lastError = e.message ?: e.javaClass.simpleName
+            OfflineAssetExtractor.invalidate(context, "db/pinyin.db")
             false
         }
     }
@@ -50,7 +70,7 @@ class PinyinEngine(private val context: Context) {
         }
     }
 
-    fun query(rawInput: String, limit: Int = 40): List<PinyinCandidate> {
+    fun query(rawInput: String, limit: Int = 60): List<PinyinCandidate> {
         val input = rawInput.lowercase().filter { it in 'a'..'z' }
         if (input.isEmpty() || !ensureOpen()) return emptyList()
         val database = db ?: return emptyList()
@@ -66,9 +86,9 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 1. 精确全拼匹配（最高权重，如 zenmele -> 怎么了, nihao -> 你好）
+        // 1. 精确全拼匹配（O(logN) 毫秒级，如 a->啊, zenmele->怎么了, nihao->你好）
         database.rawQuery(
-            "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 30",
+            "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 40",
             arrayOf(input)
         ).use { c ->
             while (c.moveToNext()) {
@@ -78,25 +98,40 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 2. 精确简拼匹配（如 zml -> 怎么了/肿么了, nh -> 你好, wsm -> 为什么）
-        if (input.length >= 2) {
-            database.rawQuery(
-                "SELECT word, freq FROM words WHERE initials = ? ORDER BY freq DESC LIMIT 35",
-                arrayOf(input)
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val w = c.getString(0)
-                    val f = c.getLong(1)
-                    putCandidate(w, input.length, 3_000_000_000L + f * 8L)
+        // 2. 精确简拼匹配（单字母如 z->在/这/中；双字母如 zh/zd；多字母如 zml/wsm，严格命中索引 <1ms）
+        database.rawQuery(
+            "SELECT word, freq FROM words WHERE initials = ? ORDER BY freq DESC LIMIT 60",
+            arrayOf(input)
+        ).use { c ->
+            while (c.moveToNext()) {
+                val w = c.getString(0)
+                val f = c.getLong(1)
+                putCandidate(w, input.length, 3_000_000_000L + f * 8L)
+            }
+        }
+
+        // 2.5 混合声母简拼匹配（如 zhd -> zd 知道/真的；shm -> sm 什么）
+        if (input.length >= 3 && (input.contains("zh") || input.contains("ch") || input.contains("sh"))) {
+            val collapsed = collapseRetroflex(input)
+            if (collapsed != input && collapsed.length >= 2) {
+                database.rawQuery(
+                    "SELECT word, freq FROM words WHERE initials = ? ORDER BY freq DESC LIMIT 35",
+                    arrayOf(collapsed)
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val w = c.getString(0)
+                        val f = c.getLong(1)
+                        putCandidate(w, input.length, 2_400_000_000L + f * 6L)
+                    }
                 }
             }
         }
 
-        // 3. 全拼前缀匹配（如 zenm -> 怎么/怎么了/怎么办）
+        // 3. 当精确全拼+简拼候选不足 20 条时，再做前缀区间扫描（避免 1~2 字母扫数万行导致卡顿）
         val upperBound = nextPrefix(input)
-        if (bestMap.size < limit && upperBound != null) {
+        if (input.length >= 2 && bestMap.size < 20 && upperBound != null) {
             database.rawQuery(
-                "SELECT word, freq FROM words WHERE full_py >= ? AND full_py < ? ORDER BY freq DESC LIMIT 25",
+                "SELECT word, freq FROM words WHERE full_py >= ? AND full_py < ? ORDER BY freq DESC LIMIT 30",
                 arrayOf(input, upperBound)
             ).use { c ->
                 while (c.moveToNext()) {
@@ -107,8 +142,7 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 4. 简拼前缀匹配（单字母如 z -> 在/这/中/知道；或 2 字母以上扩展词）
-        if (bestMap.size < limit && upperBound != null) {
+        if (input.length >= 2 && bestMap.size < 15 && upperBound != null) {
             database.rawQuery(
                 "SELECT word, freq FROM words WHERE initials >= ? AND initials < ? ORDER BY freq DESC LIMIT 25",
                 arrayOf(input, upperBound)
@@ -116,19 +150,17 @@ class PinyinEngine(private val context: Context) {
                 while (c.moveToNext()) {
                     val w = c.getString(0)
                     val f = c.getLong(1)
-                    val singleBonus = if (input.length == 1 && w.length == 1) 400_000_000L else 0L
-                    putCandidate(w, input.length, 800_000_000L + singleBonus + f * 3L)
+                    putCandidate(w, input.length, 800_000_000L + f * 3L)
                 }
             }
         }
 
-        // 5. 长拼音整句贪心切分（如输入 jintiantianqizhenhao 自动拼出整句 + 最长前缀词）
+        // 4. 长拼音整句贪心切分 + 最长前缀逐词上屏
         if (input.length >= 4) {
             val sentence = buildGreedySentence(database, input)
             if (sentence != null && sentence.length >= 2 && !bestMap.containsKey(sentence)) {
                 putCandidate(sentence, input.length, 4_200_000_000L)
             }
-            // 同时提供最长可匹配前缀词（支持逐词上屏，如先选“今天”，剩余拼音继续留在缓冲栏）
             for (cut in (input.length - 1) downTo 1) {
                 val sub = input.substring(0, cut)
                 var foundInCut = false
@@ -148,6 +180,22 @@ class PinyinEngine(private val context: Context) {
         }
 
         return bestMap.values.sortedByDescending { it.score }.take(limit)
+    }
+
+    private fun collapseRetroflex(s: String): String {
+        val sb = StringBuilder(s.length)
+        var i = 0
+        while (i < s.length) {
+            val ch = s[i]
+            if ((ch == 'z' || ch == 'c' || ch == 's') && i + 1 < s.length && s[i + 1] == 'h') {
+                sb.append(ch)
+                i += 2
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
     }
 
     private fun buildGreedySentence(database: SQLiteDatabase, input: String): String? {
@@ -172,7 +220,6 @@ class PinyinEngine(private val context: Context) {
                 if (matchedWord != null) break
             }
             if (matchedWord == null) {
-                // 尝试简拼兜底
                 val remain = input.substring(pos)
                 if (remain.length >= 2) {
                     database.rawQuery(

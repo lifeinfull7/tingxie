@@ -1,4 +1,4 @@
-name: Build PureIME Ultimate APK
+name: Build PureIME APK
 
 on:
   push:
@@ -24,8 +24,25 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Build Full Chinese Pinyin & 30+ Prediction SQLite DBs
+      - name: Build Full Chinese Pinyin & 40+ Prediction SQLite DBs
         run: python3 scripts/build_dicts.py
+
+      - name: Verify Chinese Databases Before Packaging
+        run: |
+          python3 - << 'PY'
+          import sqlite3
+          p = sqlite3.connect("app/src/main/assets/pinyin.db")
+          cnt = p.execute("SELECT COUNT(*) FROM words").fetchone()[0]
+          zh = [r[0] for r in p.execute("SELECT word FROM words WHERE initials='zh' ORDER BY freq DESC LIMIT 10")]
+          zd = [r[0] for r in p.execute("SELECT word FROM words WHERE initials='zd' ORDER BY freq DESC LIMIT 10")]
+          zml = [r[0] for r in p.execute("SELECT word FROM words WHERE initials='zml' ORDER BY freq DESC LIMIT 5")]
+          print(f"pinyin.db count={cnt}, zh={zh[:5]}, zd={zd[:5]}, zml={zml}")
+          assert cnt > 50000 and len(zh) >= 10 and len(zd) >= 10 and "怎么了" in zml
+          b = sqlite3.connect("app/src/main/assets/predict.db")
+          bcnt = b.execute("SELECT COUNT(*) FROM bigrams").fetchone()[0]
+          print(f"predict.db count={bcnt}")
+          assert bcnt > 50000
+          PY
 
       - name: Fetch Offline SenseVoice Model & Sherpa-ONNX AAR
         env:
@@ -46,11 +63,11 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Release APK (arm64-v8a)
-        run: gradle assembleRelease --no-daemon --stacktrace
+        run: gradle assembleRelease --no-daemon --console=plain
 
-      - name: Upload Ultimate APK Artifact
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PureIME-v2.0.0-Ultimate-arm64-apk
+          name: PureIME-v1.0.4-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

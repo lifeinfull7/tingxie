@@ -11,8 +11,8 @@ android {
         applicationId = "com.local.pureime"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "1.0.4"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -20,7 +20,6 @@ android {
     }
 
     androidResources {
-        // 大模型与 SQLite 词库不二次压缩，避免打包爆内存且加速首次解压
         noCompress += listOf("onnx", "db", "txt", "bin")
     }
 

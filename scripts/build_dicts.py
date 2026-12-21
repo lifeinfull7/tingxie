@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-在 GitHub Actions 打包阶段自动运行：
-1. 拉取开源雾凇拼音 (iDvel/rime-ice) 全量中文词库（8105单字 + base + ext + tencent 口语词库）
-2. 生成离线只读 SQLite 拼音/简拼数据库: app/src/main/assets/pinyin.db
-3. 对全量几十万中文多字词进行词素切分 + 融合全场景中文高频下文联想，生成 30+ 候选联想库: app/src/main/assets/predict.db
+PureIME v1.0.4 离线全中文词库与联想库构建脚本（仅在 GitHub Actions 打包阶段运行）：
+1. 拉取开源雾凇拼音 (iDvel/rime-ice) 全量中文词库（8105/41448单字 + base + ext + tencent + others）
+2. 融合现代高频聊天词汇提权（覆盖全拼音首字母如 ZH / ZD / ZML / SM / NH / WSM 等日常口语词）
+3. 生成只读 SQLite 拼音/简拼库: app/src/main/assets/pinyin.db (最高 38 万词条)
+4. 生成 40+ 候选下文联想库: app/src/main/assets/predict.db (最高 90 万关联)
 """
 
 import collections
@@ -13,21 +14,79 @@ import re
 import shutil
 import sqlite3
 import subprocess
-import sys
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 ASSETS_DIR = os.path.join(ROOT_DIR, "app", "src", "main", "assets")
 TMP_REPO = os.environ.get("RIME_ICE_DIR", "/tmp/rime-ice")
 
 CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
-PINYIN_TOKEN_RE = re.compile(r"^[a-z]+$")
 
-# 控制打包体积与查询速度的上限（覆盖全量常用汉字与高频词，总大小约 40-55MB）
-MAX_PINYIN_ENTRIES = 260000
-MAX_PREDICT_PER_PREV = 45
-MAX_PREDICT_TOTAL = 650000
+MAX_PINYIN_ENTRIES = 380000
+MAX_PREDICT_PER_PREV = 50
+MAX_PREDICT_TOTAL = 900000
 
-# 通用高覆盖中文聊天与日常表达增强层（补充纯词典切分覆盖不到的跨词自然对话衔接）
+CHAT_HIGH_FREQ_BOOST = [
+    # ZH 高频聊天常用双字词 (40+)
+    ("之后", "zhi hou"), ("最后", "zui hou"), ("正好", "zheng hao"), ("最好", "zui hao"),
+    ("真好", "zhen hao"), ("账号", "zhang hao"), ("招呼", "zhao hu"), ("找回", "zhao hui"),
+    ("只好", "zhi hao"), ("做好", "zuo hao"), ("总会", "zong hui"), ("真话", "zhen hua"),
+    ("祝贺", "zhu he"), ("自豪", "zi hao"), ("中华", "zhong hua"), ("综合", "zong he"),
+    ("组合", "zu he"), ("智慧", "zhi hui"), ("指挥", "zhi hui"), ("转化", "zhuan hua"),
+    ("整合", "zheng he"), ("震撼", "zhen han"), ("追回", "zhui hui"), ("召回", "zhao hui"),
+    ("总和", "zong he"), ("直呼", "zhi hu"), ("转行", "zhuan hang"), ("装潢", "zhuang huang"),
+    ("纵横", "zong heng"), ("证婚", "zheng hun"), ("照护", "zhao hu"), ("字号", "zi hao"),
+    ("走红", "zou hong"), ("中号", "zhong hao"), ("整活", "zheng huo"), ("真狠", "zhen hen"),
+    ("早回", "zao hui"), ("在乎", "zai hu"), ("再会", "zai hui"), ("再婚", "zai hun"),
+    ("早婚", "zao hun"), ("脏话", "zang hua"),
+
+    # ZD 高频聊天常用双字词 (40+)
+    ("知道", "zhi dao"), ("真的", "zhen de"), ("找到", "zhao dao"), ("早点", "zao dian"),
+    ("值得", "zhi de"), ("重点", "zhong dian"), ("自动", "zi dong"), ("最大", "zui da"),
+    ("最低", "zui di"), ("账单", "zhang dan"), ("指定", "zhi ding"), ("针对", "zhen dui"),
+    ("指导", "zhi dao"), ("制度", "zhi du"), ("字典", "zi dian"), ("坐等", "zuo deng"),
+    ("终点", "zhong dian"), ("中等", "zhong deng"), ("自带", "zi dai"), ("直达", "zhi da"),
+    ("走动", "zou dong"), ("转动", "zhuan dong"), ("主打", "zhu da"), ("站点", "zhan dian"),
+    ("诊断", "zhen duan"), ("阵地", "zhen di"), ("子弹", "zi dan"), ("装懂", "zhuang dong"),
+    ("自大", "zi da"), ("整点", "zheng dian"), ("注定", "zhu ding"), ("中断", "zhong duan"),
+    ("折断", "zhe duan"), ("周到", "zhou dao"), ("做东", "zuo dong"), ("阻挡", "zu dang"),
+    ("占道", "zhan dao"), ("作对", "zuo dui"), ("砸店", "za dian"), ("真多", "zhen duo"),
+
+    # 全字母高频口语词提权
+    ("怎么了", "zen me le"), ("肿么了", "zhong me le"), ("怎么啦", "zen me la"),
+    ("怎么样", "zen me yang"), ("怎么办", "zen me ban"), ("怎么回事", "zen me hui shi"),
+    ("为什么", "wei shen me"), ("在干嘛", "zai gan ma"), ("吃饭了吗", "chi fan le ma"),
+    ("不好意思", "bu hao yi si"), ("没关系", "mei guan xi"), ("对不起", "dui bu qi"),
+    ("小可爱", "xiao ke ai"), ("亲爱的", "qin ai de"), ("么么哒", "me me da"),
+    ("真的吗", "zhen de ma"), ("真的假的", "zhen de jia de"), ("什么时候", "shen me shi hou"),
+    ("在哪里", "zai na li"), ("没问题", "mei wen ti"), ("好不好", "hao bu hao"),
+    ("可以吗", "ke yi ma"), ("没事吧", "mei shi ba"), ("不开心", "bu kai xin"),
+    ("辛苦了", "xin ku le"), ("早点睡", "zao dian shui"), ("别熬夜", "bie ao ye"),
+    ("想你了", "xiang ni le"), ("好想你", "hao xiang ni"), ("知道了", "zhi dao le"),
+    ("明白了", "ming bai le"), ("太好了", "tai hao le"), ("好厉害", "hao li hai"),
+    ("什么", "shen me"), ("上面", "shang mian"), ("说明", "shuo ming"), ("睡眠", "shui mian"),
+    ("你好", "ni hao"), ("哪儿", "na er"), ("女孩", "nv hai"), ("男孩", "nan hai"),
+    ("好的", "hao de"), ("哈哈", "ha ha"), ("回家", "hui jia"), ("好吃", "hao chi"),
+    ("好看", "hao kan"), ("好玩", "hao wan"), ("好累", "hao lei"), ("好困", "hao kun"),
+    ("可以", "ke yi"), ("开心", "kai xin"), ("可爱", "ke ai"), ("可能", "ke neng"),
+    ("没有", "mei you"), ("没事", "mei shi"), ("明天", "ming tian"), ("美女", "mei nv"),
+    ("老婆", "lao po"), ("老公", "lao gong"), ("媳妇", "xi fu"), ("宝宝", "bao bao"),
+    ("宝贝", "bao bei"), ("姐姐", "jie jie"), ("哥哥", "ge ge"), ("妹妹", "mei mei"),
+    ("弟弟", "di di"), ("朋友", "peng you"), ("兄弟", "xiong di"), ("姐妹", "jie mei"),
+    ("今天", "jin tian"), ("现在", "xian zai"), ("刚才", "gang cai"), ("马上", "ma shang"),
+    ("一起", "yi qi"), ("已经", "yi jing"), ("一直", "yi zhi"), ("一下", "yi xia"),
+    ("一点", "yi dian"), ("一定", "yi ding"), ("一般", "yi ban"), ("以为", "yi wei"),
+    ("微信", "wei xin"), ("手机", "shou ji"), ("电脑", "dian nao"), ("上班", "shang ban"),
+    ("下班", "xia ban"), ("放假", "fang jia"), ("周末", "zhou mo"), ("加班", "jia ban"),
+    ("天气", "tian qi"), ("下雨", "xia yu"), ("睡觉", "shui jiao"), ("起床", "qi chuang"),
+    ("吃饭", "chi fan"), ("外卖", "wai mai"), ("奶茶", "nai cha"), ("咖啡", "ka fei"),
+    ("谢谢", "xie xie"), ("拜拜", "bai bai"), ("晚安", "wan an"), ("早安", "zao an"),
+    ("嗯嗯", "en en"), ("收到", "shou dao"), ("明白", "ming bai"), ("同意", "tong yi"),
+    ("喜欢", "xi huan"), ("觉得", "jue de"), ("希望", "xi wang"), ("需要", "xu yao"),
+    ("应该", "ying gai"), ("其实", "qi shi"), ("但是", "dan shi"), ("不过", "bu guo"),
+    ("因为", "yin wei"), ("所以", "suo yi"), ("如果", "ru guo"), ("虽然", "sui ran"),
+    ("最近", "zui jin"), ("以后", "yi hou"), ("以前", "yi qian"), ("平时", "ping shi"),
+]
+
 CONVERSATIONAL_BOOST = {
     "怎么了": [
         "呀", "啊", "呢", "嘛", "宝宝", "宝贝", "老婆", "老公", "媳妇", "姐姐", "哥哥",
@@ -47,6 +106,12 @@ CONVERSATIONAL_BOOST = {
         "小可爱", "亲爱的", "忙吗", "吃饭了吗", "睡了吗", "在忙什么", "无聊吗",
         "出来玩吗", "有空吗", "想你了", "在家吗", "上班吗", "看剧吗", "打游戏吗",
         "休息了吗", "朋友", "兄弟", "姐妹", "宝", "亲", "发呆吗", "还没睡吗"
+    ],
+    "在吗": [
+        "呀", "啊", "亲", "宝宝", "宝贝", "老婆", "老公", "姐姐", "哥哥", "朋友",
+        "兄弟", "姐妹", "老板", "老师", "方便吗", "有空吗", "忙吗", "问你个事",
+        "找你有点事", "在干嘛", "回我一下", "看到回我", "急事", "聊会儿", "出来玩",
+        "吃了吗", "睡了吗", "亲爱的", "小可爱", "媳妇", "在不在"
     ],
     "你好": [
         "呀", "啊", "请问", "很高兴认识你", "在吗", "方便吗", "打扰一下", "老板",
@@ -108,6 +173,23 @@ CONVERSATIONAL_BOOST = {
         "可以", "行", "嗯嗯", "那先这样", "有事再联系", "拜拜", "晚安", "老板",
         "老师", "姐姐", "哥哥", "宝宝", "老婆", "老公", "朋友", "兄弟"
     ],
+    "知道": [
+        "了", "吗", "呀", "啊", "呢", "的", "道", "怎么", "哪里", "什么时候",
+        "为什么", "这件事", "这个", "那个", "结果", "原因", "情况", "真相", "答案",
+        "是谁", "在哪", "就好", "就行", "吧", "没", "啦", "你的", "我的", "他的",
+        "怎么弄", "怎么办", "怎么走", "多少钱", "怎么回事"
+    ],
+    "真的": [
+        "吗", "假的", "很", "太", "好", "棒", "厉害", "喜欢", "开心", "不错",
+        "辛苦了", "谢谢", "抱歉", "对不起", "不好意思", "没关系", "没事", "可以",
+        "很好", "很棒", "特别", "非常", "超级", "好累", "好难", "绝了", "无语",
+        "服了", "没想到", "不敢相信", "想你了", "爱你", "是", "有", "没"
+    ],
+    "正好": [
+        "呀", "啊", "呢", "我也在", "我有空", "我也想", "顺路", "合适", "赶上", "遇到",
+        "碰到", "看到", "想到", "需要", "想要", "缺这个", "一起", "可以", "方便", "有时间",
+        "在家", "附近", "路过", "回来", "出门", "下班", "吃饭", "聊聊", "聚一下", "看看"
+    ],
     "真的吗": [
         "呀", "啊", "我不信", "太好了", "不会吧", "真的假的", "太棒了", "好厉害",
         "你别骗我", "认真的吗", "确定吗", "什么时候", "在哪里", "怎么回事", "太惊喜了",
@@ -168,6 +250,12 @@ CONVERSATIONAL_BOOST = {
         "开会", "出差", "回家", "一起", "再说", "再聊", "联系", "给你", "我去", "记得",
         "别忘了", "早点起", "应该", "可能", "打算", "计划"
     ],
+    "最近": [
+        "怎么样", "忙吗", "还好吗", "好累", "挺好的", "有点忙", "一直在", "在看", "在玩",
+        "天气", "太热了", "太冷了", "总觉得", "经常", "好像", "发生", "打算", "准备",
+        "有空吗", "出来聚聚", "没怎么", "瘦了", "胖了", "熬夜", "失眠", "休息", "上班",
+        "工作", "生活", "学习", "身体", "心情", "压力"
+    ],
 }
 
 
@@ -205,7 +293,6 @@ def iter_dict_yaml(path):
 
 
 def normalize_pinyin_tokens(py_str):
-    # 把类似 "zèn me le" 或 "zen me le" 规范成纯小写字母序列
     tokens = []
     for raw in py_str.strip().lower().split():
         clean = re.sub(r"[^a-z]", "", raw)
@@ -216,21 +303,17 @@ def normalize_pinyin_tokens(py_str):
 
 def parse_all_dicts():
     cn_dir = os.path.join(TMP_REPO, "cn_dicts")
-    # 1. 先解析单字表，建立单字->最高频拼音映射（用于补齐 tencent.dict.yaml 这类无拼音列的大词库）
-    char_py_best = {}  # char -> (freq, py)
+    char_py_best = {}
     single_files = [
         os.path.join(cn_dir, "8105.dict.yaml"),
         os.path.join(cn_dir, "41448.dict.yaml"),
     ]
-    # words_map[(word, full_py)] = (initials, freq)
     words_map = {}
 
     def add_word(word, tokens, freq):
         if not word or not tokens:
             return
-        if not CJK_RE.match(word):
-            return
-        if len(word) > 8:
+        if not CJK_RE.match(word) or len(word) > 8:
             return
         full_py = "".join(tokens)
         initials = "".join(t[0] for t in tokens)
@@ -258,7 +341,6 @@ def parse_all_dicts():
             freq = 100
             if len(parts) >= 3 and parts[2].strip().isdigit():
                 freq = int(parts[2].strip())
-            # 8105 常用字给基础保底权重
             if os.path.basename(sf).startswith("8105"):
                 freq = max(freq, 50)
             py = tokens[0]
@@ -267,9 +349,8 @@ def parse_all_dicts():
             if cur is None or freq > cur[0]:
                 char_py_best[word] = (freq, py)
 
-    # 2. 解析带准确多音字拼音的词库 (base, ext, others)
-    existing_word_py = {}  # word -> tokens (保留 base/ext 的准确多音字标注)
-    phrase_freq_all = collections.defaultdict(int)  # word -> max freq (用于构建全量中文联想)
+    existing_word_py = {}
+    phrase_freq_all = collections.defaultdict(int)
 
     ordered_files = [
         os.path.join(cn_dir, "base.dict.yaml"),
@@ -277,7 +358,6 @@ def parse_all_dicts():
         os.path.join(cn_dir, "tencent.dict.yaml"),
         os.path.join(cn_dir, "others.dict.yaml"),
     ]
-    # 兼容仓库中其它新增的 cn_dicts/*.dict.yaml
     for extra in sorted(glob.glob(os.path.join(cn_dir, "*.dict.yaml"))):
         if extra not in single_files and extra not in ordered_files:
             ordered_files.append(extra)
@@ -295,7 +375,7 @@ def parse_all_dicts():
                 continue
 
             tokens = None
-            freq = 100
+            freq = 120
 
             if len(parts) >= 3:
                 cand_tokens = normalize_pinyin_tokens(parts[1])
@@ -306,20 +386,19 @@ def parse_all_dicts():
             elif len(parts) == 2:
                 col2 = parts[1].strip()
                 if col2.isdigit():
-                    # 例如 tencent.dict.yaml: word \t freq
                     freq = int(col2)
                 else:
                     cand_tokens = normalize_pinyin_tokens(col2)
                     if len(cand_tokens) == len(word):
                         tokens = cand_tokens
-                        freq = 200
+                        freq = 300
 
-            # 记录到全量中文语料词频（用于生成全中文下文联想）
-            if len(word) >= 2:
-                if freq > phrase_freq_all[word]:
-                    phrase_freq_all[word] = freq
+            if is_tencent and 2 <= len(word) <= 4:
+                freq = max(freq, 250)
 
-            # 补齐无拼音列词条（如 tencent）的拼音，优先复用 base/ext 中已有的多音字注音
+            if len(word) >= 2 and freq > phrase_freq_all[word]:
+                phrase_freq_all[word] = freq
+
             if tokens is None:
                 if word in existing_word_py:
                     tokens = existing_word_py[word]
@@ -339,25 +418,30 @@ def parse_all_dicts():
                     existing_word_py[word] = tokens
 
             if tokens is not None:
-                # 稍微控制 tencent 极低频长尾词，避免把纯噪声词塞进候选
-                if is_tencent and len(word) >= 5 and freq < 50:
+                if is_tencent and len(word) >= 6 and freq < 50:
                     continue
                 add_word(word, tokens, freq)
 
-    # 把 CONVERSATIONAL_BOOST 里的口语词也确保加入拼音库
+    for rank_idx, (w, py_str) in enumerate(CHAT_HIGH_FREQ_BOOST):
+        tokens = normalize_pinyin_tokens(py_str)
+        if len(tokens) == len(w):
+            boost_freq = 600000 - rank_idx * 500
+            add_word(w, tokens, boost_freq)
+            phrase_freq_all[w] = max(phrase_freq_all[w], boost_freq)
+
     for prev, nexts in CONVERSATIONAL_BOOST.items():
         for w in [prev] + nexts:
             if not CJK_RE.match(w) or len(w) > 8:
                 continue
-            phrase_freq_all[w] = max(phrase_freq_all[w], 5000)
+            phrase_freq_all[w] = max(phrase_freq_all[w], 12000)
             if w in existing_word_py:
-                add_word(w, existing_word_py[w], 8000)
+                add_word(w, existing_word_py[w], 25000)
             else:
                 inferred = [char_py_best[c][1] for c in w if c in char_py_best]
                 if len(inferred) == len(w):
-                    add_word(w, inferred, 8000)
+                    add_word(w, inferred, 25000)
 
-    print(f"[build_dicts] Total raw pinyin entries: {len(words_map)}, total phrases for prediction: {len(phrase_freq_all)}")
+    print(f"[build_dicts] Total raw pinyin entries: {len(words_map)}, total phrases: {len(phrase_freq_all)}")
     return words_map, phrase_freq_all
 
 
@@ -367,7 +451,6 @@ def write_pinyin_db(words_map):
     if os.path.exists(db_path):
         os.remove(db_path)
 
-    # 保证所有单字 100% 保留，其余多字词按 freq 降序截取到上限
     singles = []
     multis = []
     for (word, full_py), (initials, freq) in words_map.items():
@@ -413,8 +496,6 @@ def write_predict_db(phrase_freq_all):
     if os.path.exists(db_path):
         os.remove(db_path)
 
-    # 从全量中文几十万词条中切分出所有 prev -> next 关联关系
-    # 这样无论用户输入任意汉字、两字词、三字词、四字词，都能立即联想出几十个后续词
     bigrams = collections.defaultdict(lambda: collections.defaultdict(int))
 
     for phrase, freq in phrase_freq_all.items():
@@ -422,18 +503,15 @@ def write_predict_db(phrase_freq_all):
         if L < 2 or L > 8:
             continue
         base_w = max(1, min(freq, 500000))
-        # 对所有合理切分点建立前缀->后缀映射
         max_split = min(4, L - 1)
         for k in range(1, max_split + 1):
             prev = phrase[:k]
             nxt = phrase[k:]
             if not prev or not nxt:
                 continue
-            # 鼓励 1~3 字自然延续，避免过长冷门后缀排在最前
             bonus = 2 if len(nxt) <= 3 else 1
             bigrams[prev][nxt] += base_w * bonus
 
-        # 对 4~6 字词额外做中部 2 字词衔接（例如 “今天天气真好” -> “天气”->“真好”）
         if L >= 4:
             for i in range(1, L - 2):
                 prev2 = phrase[i:i + 2]
@@ -441,7 +519,6 @@ def write_predict_db(phrase_freq_all):
                 if 1 <= len(nxt2) <= 3:
                     bigrams[prev2][nxt2] += max(1, base_w // 2)
 
-    # 注入高优先级口语聊天增强层
     for prev, next_list in CONVERSATIONAL_BOOST.items():
         total = len(next_list)
         for idx, nxt in enumerate(next_list):
@@ -449,14 +526,15 @@ def write_predict_db(phrase_freq_all):
             if score > bigrams[prev][nxt]:
                 bigrams[prev][nxt] = score
 
-    # 为每个 prev 保留前 MAX_PREDICT_PER_PREV 条最高分联想
     all_rows = []
-    # 先对 prev 按总热度排序，保证高频词和全部常见字优先入选
     prev_scores = []
     for prev, nxt_dict in bigrams.items():
         top_score = max(nxt_dict.values())
-        # 单字和口语核心词给优先配额
-        priority = top_score + (1000000 if len(prev) == 1 else 0) + (5000000 if prev in CONVERSATIONAL_BOOST else 0)
+        priority = (
+            top_score
+            + (1000000 if len(prev) == 1 else 0)
+            + (5000000 if prev in CONVERSATIONAL_BOOST else 0)
+        )
         prev_scores.append((priority, prev))
     prev_scores.sort(key=lambda x: x[0], reverse=True)
 

@@ -1,16 +1,19 @@
 package com.local.pureime.ime
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -32,7 +35,9 @@ import java.util.concurrent.Executors
 class PureInputMethodService : InputMethodService() {
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private val bgExecutor = Executors.newSingleThreadExecutor()
+    // 拼音查询与下文联想使用独立线程池，防止 predict.db 解压阻塞打字出字
+    private val pinyinExecutor = Executors.newSingleThreadExecutor()
+    private val predictExecutor = Executors.newSingleThreadExecutor()
     private val voiceExecutor = Executors.newSingleThreadExecutor()
 
     private lateinit var pinyinEngine: PinyinEngine
@@ -55,10 +60,12 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var keyboardRowsContainer: LinearLayout
 
     private var isChineseMode = true
+    private var wasForcedAsciiByPassword = false
     private var isShiftOn = false
     private var isSymbolMode = false
     private var isPrivatePanelVisible = false
     private var isSensitiveLocked = false
+    private var isPasswordLocked = false
     private var sensitiveReason = ""
     private var isTranscribing = false
 
@@ -68,6 +75,24 @@ class PureInputMethodService : InputMethodService() {
 
     private var cachedPhrases: List<String> = emptyList()
     private var cachedBlacklist: Set<String> = SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES
+
+    // 退格键长按加速连删状态
+    private var isDeleteHeld = false
+    private var deleteRepeatCount = 0
+    private val deleteRepeatRunnable = object : Runnable {
+        override fun run() {
+            if (!isDeleteHeld) return
+            deleteRepeatCount++
+            performDeleteTick(repeatCount = deleteRepeatCount, refreshPredictAfter = false)
+            // 越按越快：前 10 次每 68ms 删 1 字，之后每 32ms 连续疾速删字
+            val nextDelay = when {
+                deleteRepeatCount < 10 -> 68L
+                deleteRepeatCount < 30 -> 38L
+                else -> 30L
+            }
+            uiHandler.postDelayed(this, nextDelay)
+        }
+    }
 
     private val idleReleaseRunnable = Runnable {
         voiceExecutor.execute {
@@ -94,11 +119,9 @@ class PureInputMethodService : InputMethodService() {
         pinyinEngine = PinyinEngine(applicationContext)
         predictEngine = PredictEngine(applicationContext)
         asrEngine = SherpaSenseVoiceEngine(applicationContext)
-        // 后台预热轻量 SQLite 词库与联想库（不加载 230MB 语音模型，保证秒弹键盘）
-        bgExecutor.execute {
-            pinyinEngine.ensureOpen()
-            predictEngine.ensureOpen()
-        }
+        // 独立后台线程分别预热拼音库与联想库，打字不被阻塞
+        pinyinExecutor.execute { pinyinEngine.ensureOpen() }
+        predictExecutor.execute { predictEngine.ensureOpen() }
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
@@ -122,7 +145,7 @@ class PureInputMethodService : InputMethodService() {
         }
 
         statusView = TextView(this).apply {
-            text = "● 离线就绪"
+            text = "● 离线中文 · 零联网"
             textSize = 12f
             setTextColor(Color.parseColor("#4ADE80"))
             maxLines = 1
@@ -169,7 +192,7 @@ class PureInputMethodService : InputMethodService() {
         }
         rootContainer.addView(composingBar)
 
-        // 3. 横滑候选词 / 30+ 下文联想栏
+        // 3. 横滑中文候选词 / 40+ 下文联想栏
         candidateContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -177,10 +200,11 @@ class PureInputMethodService : InputMethodService() {
         }
         candidateScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
+            setBackgroundColor(Color.parseColor("#181C24"))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(38)
-            )
+                dp(40)
+            ).apply { bottomMargin = dp(3) }
             addView(candidateContainer)
         }
         rootContainer.addView(candidateScroll)
@@ -206,33 +230,43 @@ class PureInputMethodService : InputMethodService() {
 
         renderKeyboard()
         applySecurityState()
+        showIdleCandidateHint()
         return rootContainer
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        stopDeleteRepeat()
         cachedBlacklist = CryptoStore.loadBlacklist(this)
         val result = SensitiveDetector.evaluate(info, cachedBlacklist)
         isSensitiveLocked = result.isSensitive
+        isPasswordLocked = result.isPassword
         sensitiveReason = result.reason
 
         resetComposing(commitRaw = false)
         lastCommittedWord = null
         hideAndClearPrivatePanel()
 
-        if (isSensitiveLocked) {
+        if (isPasswordLocked) {
+            // 仅密码框强制直出字符，避免中文上屏影响输密码
             voiceRecorder.cancelAndWipe()
+            if (isChineseMode) wasForcedAsciiByPassword = true
             isChineseMode = false
             clearCandidatesUi()
         } else {
-            if (!isChineseMode && !isSymbolMode) {
+            if (wasForcedAsciiByPassword) {
                 isChineseMode = true
+                wasForcedAsciiByPassword = false
             }
-            bgExecutor.execute {
-                pinyinEngine.reloadUserFreq()
-                predictEngine.reloadUserData()
+            if (isSensitiveLocked) {
+                // 敏感应用或无痕框：保持离线中文打字可用，但彻底关闭语音、学习记录与联想
+                voiceRecorder.cancelAndWipe()
+                clearCandidatesUi()
+            } else {
+                pinyinExecutor.execute { pinyinEngine.reloadUserFreq() }
+                predictExecutor.execute { predictEngine.reloadUserData() }
+                refreshPredictionsAsync(null)
             }
-            refreshPredictionsAsync(null)
         }
         renderKeyboard()
         applySecurityState()
@@ -240,6 +274,7 @@ class PureInputMethodService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
+        stopDeleteRepeat()
         voiceRecorder.cancelAndWipe()
         resetComposing(commitRaw = false)
         hideAndClearPrivatePanel()
@@ -249,19 +284,91 @@ class PureInputMethodService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        stopDeleteRepeat()
         voiceRecorder.cancelAndWipe()
         uiHandler.removeCallbacksAndMessages(null)
-        bgExecutor.execute {
-            pinyinEngine.close()
-            predictEngine.close()
-        }
-        voiceExecutor.execute {
-            asrEngine.release()
-        }
-        bgExecutor.shutdown()
+        pinyinExecutor.execute { pinyinEngine.close() }
+        predictExecutor.execute { predictEngine.close() }
+        voiceExecutor.execute { asrEngine.release() }
+        pinyinExecutor.shutdown()
+        predictExecutor.shutdown()
         voiceExecutor.shutdown()
         cachedPhrases = emptyList()
         super.onDestroy()
+    }
+
+    // ==================== 退格键长按加速连删 ====================
+
+    private fun stopDeleteRepeat() {
+        isDeleteHeld = false
+        deleteRepeatCount = 0
+        uiHandler.removeCallbacks(deleteRepeatRunnable)
+    }
+
+    private fun performDeleteTick(repeatCount: Int, refreshPredictAfter: Boolean) {
+        val ic = currentInputConnection ?: return
+        if (composingPinyin.isNotEmpty()) {
+            // 连续长按超过 10 次直接整段清掉拼音缓冲，体验更跟手
+            if (repeatCount >= 10) {
+                composingPinyin.clear()
+            } else {
+                composingPinyin.deleteCharAt(composingPinyin.length - 1)
+            }
+            if (composingPinyin.isEmpty()) {
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+                composingBar.visibility = View.GONE
+                currentPinyinCandidates = emptyList()
+                if (refreshPredictAfter) {
+                    refreshPredictionsAsync(null)
+                } else {
+                    clearCandidatesUi()
+                }
+            } else {
+                updatePinyinCandidatesAsync()
+            }
+            return
+        }
+
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+        } else {
+            // 连续长按超过 32 次进入 2 字/帧高速清除模式，长段文字一秒清空
+            val deleteCount = if (repeatCount >= 32) 2 else 1
+            ic.deleteSurroundingText(deleteCount, 0)
+        }
+        lastCommittedWord = null
+        if (refreshPredictAfter) {
+            refreshPredictionsAsync(null)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachRepeatDeleteTouch(btn: Button) {
+        btn.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.isPressed = true
+                    stopDeleteRepeat()
+                    isDeleteHeld = true
+                    deleteRepeatCount = 0
+                    performDeleteTick(repeatCount = 0, refreshPredictAfter = false)
+                    // 按住超过 320ms 启动自动加速连删
+                    uiHandler.postDelayed(deleteRepeatRunnable, 320L)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    stopDeleteRepeat()
+                    if (composingPinyin.isEmpty()) {
+                        refreshPredictionsAsync(null)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     // ==================== 离线 SenseVoice 语音控制 ====================
@@ -273,13 +380,11 @@ class PureInputMethodService : InputMethodService() {
         }
         if (isTranscribing) return
 
-        // 正在录音 -> 立即停止并识别
         if (voiceRecorder.isActive()) {
             finishVoiceAndTranscribe()
             return
         }
 
-        // 检查录音权限（InputMethodService 不能直接弹权限窗，自动跳到主界面授权）
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             flashStatus("请先在主界面授予本地录音权限", "#FBBF24")
             val intent = Intent(this, MainActivity::class.java).apply {
@@ -295,7 +400,6 @@ class PureInputMethodService : InputMethodService() {
             return
         }
 
-        // 先提交未上屏的拼音缓冲
         if (composingPinyin.isNotEmpty()) {
             resetComposing(commitRaw = true)
         }
@@ -331,7 +435,6 @@ class PureInputMethodService : InputMethodService() {
         )
 
         if (started && !asrEngine.isLoaded()) {
-            // 边录边在后台把 SenseVoice 引擎预热起来，松手零等待
             voiceExecutor.execute {
                 asrEngine.ensureLoaded { msg ->
                     uiHandler.post {
@@ -429,7 +532,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 拼音输入与 30+ 下文联想 ====================
+    // ==================== 离线中文拼音与 40+ 下文联想 ====================
 
     private fun updatePinyinCandidatesAsync() {
         val py = composingPinyin.toString()
@@ -443,11 +546,15 @@ class PureInputMethodService : InputMethodService() {
         composingBar.visibility = View.VISIBLE
         currentInputConnection?.setComposingText(py, 1)
 
-        bgExecutor.execute {
-            val list = pinyinEngine.query(py, 40)
+        pinyinExecutor.execute {
+            val list = pinyinEngine.query(py, 60)
+            val err = pinyinEngine.lastError
             uiHandler.post {
                 if (composingPinyin.toString() != py) return@post
                 currentPinyinCandidates = list
+                if (list.isEmpty() && !err.isNullOrEmpty()) {
+                    flashStatus("拼音词库加载异常: $err", "#F87171")
+                }
                 renderPinyinCandidates(list)
             }
         }
@@ -483,15 +590,16 @@ class PureInputMethodService : InputMethodService() {
 
         ic.commitText(cand.text, 1)
 
-        // 非敏感模式下本地 AES 加密学习词频与上下文搭配
         if (!isSensitiveLocked) {
-            bgExecutor.execute {
+            pinyinExecutor.execute {
                 CryptoStore.recordUserWord(applicationContext, cand.text)
-                if (!prevWord.isNullOrEmpty()) {
-                    CryptoStore.recordUserBigram(applicationContext, prevWord, cand.text)
-                }
                 pinyinEngine.reloadUserFreq()
-                predictEngine.reloadUserData()
+            }
+            if (!prevWord.isNullOrEmpty()) {
+                predictExecutor.execute {
+                    CryptoStore.recordUserBigram(applicationContext, prevWord, cand.text)
+                    predictEngine.reloadUserData()
+                }
             }
         }
 
@@ -514,15 +622,19 @@ class PureInputMethodService : InputMethodService() {
         }
         val before = currentInputConnection?.getTextBeforeCursor(10, 0)?.toString().orEmpty()
         if (before.isEmpty() && anchorWord.isNullOrEmpty()) {
-            clearCandidatesUi()
+            showIdleCandidateHint()
             return
         }
 
-        bgExecutor.execute {
-            val preds = predictEngine.predict(before, anchorWord, 38)
+        predictExecutor.execute {
+            val preds = predictEngine.predict(before, anchorWord, 45)
             uiHandler.post {
                 if (isSensitiveLocked || composingPinyin.isNotEmpty()) return@post
-                renderPredictions(preds)
+                if (preds.isEmpty()) {
+                    showIdleCandidateHint()
+                } else {
+                    renderPredictions(preds)
+                }
             }
         }
     }
@@ -538,12 +650,15 @@ class PureInputMethodService : InputMethodService() {
                 val prev = lastCommittedWord
                 ic.commitText(word, 1)
                 if (!isSensitiveLocked) {
-                    bgExecutor.execute {
+                    pinyinExecutor.execute {
                         CryptoStore.recordUserWord(applicationContext, word)
-                        if (!prev.isNullOrEmpty()) {
+                        pinyinEngine.reloadUserFreq()
+                    }
+                    if (!prev.isNullOrEmpty()) {
+                        predictExecutor.execute {
                             CryptoStore.recordUserBigram(applicationContext, prev, word)
+                            predictEngine.reloadUserData()
                         }
-                        predictEngine.reloadUserData()
                     }
                 }
                 lastCommittedWord = word
@@ -553,14 +668,29 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
+    private fun showIdleCandidateHint() {
+        if (!::candidateContainer.isInitialized) return
+        candidateContainer.removeAllViews()
+        val hintText = when {
+            isPasswordLocked -> "安全密码模式 · 零记录直输"
+            isSensitiveLocked -> "隐私熔断($sensitiveReason) · 零记录可打中文"
+            isChineseMode -> "离线中文就绪 · 支持全拼与简拼（如 zml / zh / zd）"
+            else -> "英文模式 · 点左下“EN”切回中文"
+        }
+        candidateContainer.addView(TextView(this).apply {
+            text = hintText
+            textSize = 12f
+            setTextColor(Color.parseColor("#6B7280"))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        })
+    }
+
     private fun clearCandidatesUi() {
         currentPinyinCandidates = emptyList()
         if (::composingBar.isInitialized) {
             composingBar.visibility = View.GONE
         }
-        if (::candidateContainer.isInitialized) {
-            candidateContainer.removeAllViews()
-        }
+        showIdleCandidateHint()
     }
 
     private fun resetComposing(commitRaw: Boolean) {
@@ -582,13 +712,21 @@ class PureInputMethodService : InputMethodService() {
 
     private fun applySecurityState() {
         if (!::statusView.isInitialized) return
-        if (isSensitiveLocked) {
-            statusView.text = "● 安全熔断($sensitiveReason) 零记录"
-            statusView.setTextColor(Color.parseColor("#F87171"))
-        } else {
-            val modeText = if (isChineseMode) "离线中文" else "离线英文"
-            statusView.text = "● $modeText · 零联网"
-            statusView.setTextColor(Color.parseColor("#4ADE80"))
+        when {
+            isPasswordLocked -> {
+                statusView.text = "● 安全熔断(密码框) 零记录"
+                statusView.setTextColor(Color.parseColor("#F87171"))
+            }
+            isSensitiveLocked -> {
+                val lang = if (isChineseMode) "中" else "EN"
+                statusView.text = "● 安全熔断($sensitiveReason/$lang) 零记录"
+                statusView.setTextColor(Color.parseColor("#FB923C"))
+            }
+            else -> {
+                val modeText = if (isChineseMode) "离线中文" else "离线英文"
+                statusView.text = "● $modeText · 零联网"
+                statusView.setTextColor(Color.parseColor("#4ADE80"))
+            }
         }
         updateVoiceButtonUi(listening = voiceRecorder.isActive(), busy = isTranscribing)
     }
@@ -634,7 +772,7 @@ class PureInputMethodService : InputMethodService() {
                 isAllCaps = false
                 textSize = 13f
                 setTextColor(Color.parseColor("#E5E7EB"))
-                background = roundedBg("#1F2937", 8)
+                background = keyBg("#1F2937", "#374151", 8)
                 minWidth = 0
                 minimumWidth = 0
                 minHeight = dp(34)
@@ -679,16 +817,26 @@ class PureInputMethodService : InputMethodService() {
                     !isSymbolMode && !isChineseMode && isShiftOn && key.length == 1 -> key.uppercase()
                     else -> key
                 }
-                val bgColor = when (key) {
+                val normalColor = when (key) {
                     "SHIFT" -> if (isShiftOn) "#2563EB" else "#2B313B"
                     "DEL", "ABC" -> "#2B313B"
                     else -> "#20242C"
                 }
-
-                val btn = makeKeyButton(label, bgColor, weight) {
-                    handleKeyPress(key)
+                val pressedColor = when (key) {
+                    "DEL" -> "#991B1B"
+                    else -> "#3B4252"
                 }
-                rowLayout.addView(btn)
+
+                if (key == "DEL") {
+                    val delBtn = makeKeyButton(label, normalColor, pressedColor, weight, null)
+                    attachRepeatDeleteTouch(delBtn)
+                    rowLayout.addView(delBtn)
+                } else {
+                    val btn = makeKeyButton(label, normalColor, pressedColor, weight) {
+                        handleKeyPress(key)
+                    }
+                    rowLayout.addView(btn)
+                }
             }
             keyboardRowsContainer.addView(rowLayout)
         }
@@ -698,14 +846,19 @@ class PureInputMethodService : InputMethodService() {
             gravity = Gravity.CENTER
             setPadding(0, dp(2), 0, dp(2))
         }
-        bottomRow.addView(makeKeyButton(if (isSymbolMode) "ABC" else "123", "#2B313B", 1.35f) {
+        bottomRow.addView(makeKeyButton(if (isSymbolMode) "ABC" else "123", "#2B313B", "#4B5563", 1.35f) {
             resetComposing(commitRaw = true)
             isSymbolMode = !isSymbolMode
             renderKeyboard()
         })
-        bottomRow.addView(makeKeyButton(if (isChineseMode) "中" else "EN", if (isChineseMode) "#0F766E" else "#2B313B", 1.15f) {
-            if (isSensitiveLocked) {
-                flashStatus("敏感框锁定纯字符模式", "#F87171")
+        bottomRow.addView(makeKeyButton(
+            if (isChineseMode) "中" else "EN",
+            if (isChineseMode) "#0F766E" else "#2B313B",
+            "#115E59",
+            1.15f
+        ) {
+            if (isPasswordLocked) {
+                flashStatus("密码框锁定直输字符", "#F87171")
                 return@makeKeyButton
             }
             resetComposing(commitRaw = true)
@@ -713,25 +866,26 @@ class PureInputMethodService : InputMethodService() {
             isSymbolMode = false
             renderKeyboard()
             applySecurityState()
+            showIdleCandidateHint()
         })
         val comma = if (isChineseMode && !isSymbolMode) "，" else ","
-        bottomRow.addView(makeKeyButton(comma, "#20242C", 0.9f) {
+        bottomRow.addView(makeKeyButton(comma, "#20242C", "#3B4252", 0.9f) {
             commitFirstOrRaw()
             currentInputConnection?.commitText(comma, 1)
             lastCommittedWord = null
             clearCandidatesUi()
         })
-        bottomRow.addView(makeKeyButton("空格", "#20242C", 3.4f) {
+        bottomRow.addView(makeKeyButton("空格", "#20242C", "#3B4252", 3.4f) {
             handleSpaceKey()
         })
         val period = if (isChineseMode && !isSymbolMode) "。" else "."
-        bottomRow.addView(makeKeyButton(period, "#20242C", 0.9f) {
+        bottomRow.addView(makeKeyButton(period, "#20242C", "#3B4252", 0.9f) {
             commitFirstOrRaw()
             currentInputConnection?.commitText(period, 1)
             lastCommittedWord = null
             clearCandidatesUi()
         })
-        bottomRow.addView(makeKeyButton("回车", "#1D4ED8", 1.6f) {
+        bottomRow.addView(makeKeyButton("回车", "#1D4ED8", "#2563EB", 1.6f) {
             handleEnterKey()
         })
         keyboardRowsContainer.addView(bottomRow)
@@ -774,36 +928,17 @@ class PureInputMethodService : InputMethodService() {
                 }
                 renderKeyboard()
                 applySecurityState()
+                showIdleCandidateHint()
             }
             "ABC" -> {
                 isSymbolMode = false
                 renderKeyboard()
             }
             "DEL" -> {
-                if (composingPinyin.isNotEmpty()) {
-                    composingPinyin.deleteCharAt(composingPinyin.length - 1)
-                    if (composingPinyin.isEmpty()) {
-                        ic.setComposingText("", 1)
-                        ic.finishComposingText()
-                        composingBar.visibility = View.GONE
-                        currentPinyinCandidates = emptyList()
-                        refreshPredictionsAsync(null)
-                    } else {
-                        updatePinyinCandidatesAsync()
-                    }
-                } else {
-                    val selected = ic.getSelectedText(0)
-                    if (!selected.isNullOrEmpty()) {
-                        ic.commitText("", 1)
-                    } else {
-                        ic.deleteSurroundingText(1, 0)
-                    }
-                    lastCommittedWord = null
-                    refreshPredictionsAsync(null)
-                }
+                performDeleteTick(repeatCount = 0, refreshPredictAfter = true)
             }
             else -> {
-                if (!isSymbolMode && isChineseMode && !isSensitiveLocked && key.length == 1 && key[0] in 'a'..'z') {
+                if (!isSymbolMode && isChineseMode && !isPasswordLocked && key.length == 1 && key[0] in 'a'..'z') {
                     if (composingPinyin.length < 32) {
                         composingPinyin.append(key)
                         updatePinyinCandidatesAsync()
@@ -823,7 +958,6 @@ class PureInputMethodService : InputMethodService() {
     private fun handleEnterKey() {
         val ic = currentInputConnection ?: return
         if (composingPinyin.isNotEmpty()) {
-            // 正在打拼音时按回车直接把原始英文串上屏（符合主流中文输入法习惯）
             resetComposing(commitRaw = true)
             clearCandidatesUi()
             return
@@ -850,7 +984,7 @@ class PureInputMethodService : InputMethodService() {
             isAllCaps = false
             textSize = 14f
             setTextColor(Color.parseColor(if (highlight) "#FFFFFF" else "#E5E7EB"))
-            background = roundedBg(if (highlight) "#1D4ED8" else "#202632", 8)
+            background = keyBg(if (highlight) "#1D4ED8" else "#232A38", "#3B82F6", 8)
             minWidth = 0
             minimumWidth = 0
             minHeight = dp(32)
@@ -884,13 +1018,19 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    private fun makeKeyButton(label: String, bgHex: String, weight: Float, onClick: () -> Unit): Button {
+    private fun makeKeyButton(
+        label: String,
+        bgHex: String,
+        pressedHex: String,
+        weight: Float,
+        onClick: (() -> Unit)?
+    ): Button {
         return Button(this).apply {
             text = label
             isAllCaps = false
             textSize = if (label.length == 1) 17f else 13f
             setTextColor(Color.parseColor("#F3F4F6"))
-            background = roundedBg(bgHex, 6)
+            background = keyBg(bgHex, pressedHex, 6)
             minWidth = 0
             minimumWidth = 0
             minHeight = dp(44)
@@ -899,7 +1039,16 @@ class PureInputMethodService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(0, dp(44), weight).apply {
                 setMargins(dp(2), dp(2), dp(2), dp(2))
             }
-            setOnClickListener { onClick() }
+            if (onClick != null) {
+                setOnClickListener { onClick() }
+            }
+        }
+    }
+
+    private fun keyBg(normalHex: String, pressedHex: String, radiusDp: Int): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), roundedBg(pressedHex, radiusDp))
+            addState(intArrayOf(), roundedBg(normalHex, radiusDp))
         }
     }
 

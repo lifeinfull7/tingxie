@@ -7,12 +7,6 @@ import com.local.pureime.security.CryptoStore
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
 
-/**
- * SenseVoice-Small (INT8) 纯离线语音引擎封装：
- * - 通过反射对接 sherpa-onnx AAR，避免不同 Kotlin 编译器版本导致的元数据兼容报错
- * - 懒加载 + 闲置 3 分钟自动 release()，防切银行/微信时被系统杀后台
- * - 内置 SenseVoice 标点/数字规整 (ITN) + 本地 AES 加密同音纠错表
- */
 class SherpaSenseVoiceEngine(private val context: Context) {
 
     private var recognizerObj: Any? = null
@@ -56,7 +50,12 @@ class SherpaSenseVoiceEngine(private val context: Context) {
             val modelConfig = createDefaultInstance("com.k2fsa.sherpa.onnx.OfflineModelConfig")
             setProp(modelConfig, listOf("setSenseVoice"), "senseVoice", svConfig)
             setProp(modelConfig, listOf("setTokens"), "tokens", tokensFile.absolutePath)
-            setProp(modelConfig, listOf("setNumThreads"), "numThreads", minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2)))
+            setProp(
+                modelConfig,
+                listOf("setNumThreads"),
+                "numThreads",
+                minOf(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(2))
+            )
             setProp(modelConfig, listOf("setProvider"), "provider", "cpu")
             setProp(modelConfig, listOf("setDebug"), "debug", false)
 
@@ -76,7 +75,9 @@ class SherpaSenseVoiceEngine(private val context: Context) {
             createStreamMethod = recClass.getMethod("createStream")
             decodeMethod = recClass.getMethod("decode", streamClass)
             getResultMethod = recClass.getMethod("getResult", streamClass)
-            releaseMethod = recClass.methods.firstOrNull { it.name == "release" && it.parameterCount == 0 }
+            releaseMethod = recClass.methods.firstOrNull {
+                it.name == "release" && it.parameterTypes.isEmpty()
+            }
 
             Result.success(Unit)
         } catch (e: Throwable) {
@@ -95,7 +96,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
                 val accept = stream.javaClass.getMethod(
                     "acceptWaveform",
                     FloatArray::class.java,
-                    Int::class.javaPrimitiveType
+                    Int::class.java
                 )
                 accept.invoke(stream, samples, VoiceRecorder.SAMPLE_RATE)
                 decodeMethod!!.invoke(rec, stream)
@@ -104,10 +105,10 @@ class SherpaSenseVoiceEngine(private val context: Context) {
                 val cleaned = postProcessText(rawText)
                 Result.success(cleaned)
             } finally {
-                // 识别完立刻释放底层流并覆零音频数组
                 try {
-                    stream.javaClass.methods.firstOrNull { it.name == "release" && it.parameterCount == 0 }
-                        ?.invoke(stream)
+                    stream.javaClass.methods.firstOrNull {
+                        it.name == "release" && it.parameterTypes.isEmpty()
+                    }?.invoke(stream)
                 } catch (_: Exception) {
                 }
                 samples.fill(0f)
@@ -143,7 +144,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
 
     private fun readResultText(resultObj: Any): String {
         val getText = resultObj.javaClass.methods.firstOrNull {
-            it.name == "getText" && it.parameterCount == 0
+            it.name == "getText" && it.parameterTypes.isEmpty()
         }
         if (getText != null) {
             return (getText.invoke(resultObj) as? String).orEmpty()
@@ -157,7 +158,6 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     }
 
     private fun instantiateRecognizer(recClass: Class<*>, recConfig: Any): Any {
-        // 优先匹配 (AssetManager, OfflineRecognizerConfig) 并传入 null 走本地绝对路径
         val twoArg = recClass.constructors.firstOrNull { ctor ->
             ctor.parameterTypes.size == 2 &&
                 AssetManager::class.java.isAssignableFrom(ctor.parameterTypes[0]) &&
@@ -178,11 +178,10 @@ class SherpaSenseVoiceEngine(private val context: Context) {
 
     private fun createDefaultInstance(className: String): Any {
         val clazz = Class.forName(className)
-        val noArg = clazz.constructors.firstOrNull { it.parameterCount == 0 }
+        val noArg = clazz.constructors.firstOrNull { it.parameterTypes.isEmpty() }
         if (noArg != null) {
             return noArg.newInstance()
         }
-        // 兼容 Kotlin 合成默认参数构造器 (..., int mask, DefaultConstructorMarker)
         val synth: Constructor<*> = clazz.constructors.firstOrNull { c ->
             val types = c.parameterTypes
             types.size >= 2 && types.last().name.contains("DefaultConstructorMarker")
@@ -193,21 +192,21 @@ class SherpaSenseVoiceEngine(private val context: Context) {
         for (i in 0 until types.size - 2) {
             args[i] = defaultPrimitiveValue(types[i])
         }
-        args[types.size - 2] = -1 // 全部参数采用 Kotlin 默认值
+        args[types.size - 2] = -1
         args[types.size - 1] = null
         return synth.newInstance(*args)
     }
 
     private fun defaultPrimitiveValue(type: Class<*>): Any? {
         return when (type) {
-            Int::class.javaPrimitiveType -> 0
-            Long::class.javaPrimitiveType -> 0L
-            Float::class.javaPrimitiveType -> 0f
-            Double::class.javaPrimitiveType -> 0.0
-            Boolean::class.javaPrimitiveType -> false
-            Byte::class.javaPrimitiveType -> 0.toByte()
-            Short::class.javaPrimitiveType -> 0.toShort()
-            Char::class.javaPrimitiveType -> '\u0000'
+            Int::class.java -> 0
+            Long::class.java -> 0L
+            Float::class.java -> 0f
+            Double::class.java -> 0.0
+            Boolean::class.java -> false
+            Byte::class.java -> 0.toByte()
+            Short::class.java -> 0.toShort()
+            Char::class.java -> '\u0000'
             else -> null
         }
     }
@@ -216,7 +215,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
         val clazz = target.javaClass
         for (name in setterNames) {
             val m = clazz.methods.firstOrNull { method ->
-                method.name == name && method.parameterCount == 1
+                method.name == name && method.parameterTypes.size == 1
             }
             if (m != null) {
                 m.invoke(target, value)
