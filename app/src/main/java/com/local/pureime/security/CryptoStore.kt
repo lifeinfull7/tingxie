@@ -24,6 +24,7 @@ object CryptoStore {
     private const val FILE_CUSTOM_PREDICTS = "custom_predicts.enc"
     private const val FILE_USER_FREQ = "user_word_freq.enc"
     private const val FILE_USER_BIGRAM = "user_bigram_freq.enc"
+    private const val FILE_SETTINGS = "ime_settings.enc"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -86,6 +87,33 @@ object CryptoStore {
         }
     }
 
+    // 开关配置（严格默认关闭自动纠错与提前静音断句）
+    data class ImeSettings(
+        val voiceAutoStopOnSilence: Boolean = false,
+        val enableVoiceReplaceRules: Boolean = false
+    )
+
+    fun loadSettings(context: Context): ImeSettings {
+        val json = readAndDecrypt(context, FILE_SETTINGS) ?: return ImeSettings()
+        return try {
+            val obj = JSONObject(json)
+            ImeSettings(
+                voiceAutoStopOnSilence = obj.optBoolean("voiceAutoStopOnSilence", false),
+                enableVoiceReplaceRules = obj.optBoolean("enableVoiceReplaceRules", false)
+            )
+        } catch (_: Exception) {
+            ImeSettings()
+        }
+    }
+
+    fun saveSettings(context: Context, settings: ImeSettings) {
+        val obj = JSONObject().apply {
+            put("voiceAutoStopOnSilence", settings.voiceAutoStopOnSilence)
+            put("enableVoiceReplaceRules", settings.enableVoiceReplaceRules)
+        }
+        encryptAndWrite(context, FILE_SETTINGS, obj.toString())
+    }
+
     fun loadPhrases(context: Context): MutableList<String> {
         val json = readAndDecrypt(context, FILE_PHRASES) ?: return mutableListOf()
         return try {
@@ -135,6 +163,7 @@ object CryptoStore {
     }
 
     fun loadVoiceReplacePairs(context: Context): List<Pair<String, String>> {
+        if (!loadSettings(context).enableVoiceReplaceRules) return emptyList()
         val raw = loadVoiceReplacesRaw(context)
         if (raw.isEmpty()) return emptyList()
         val list = ArrayList<Pair<String, String>>()

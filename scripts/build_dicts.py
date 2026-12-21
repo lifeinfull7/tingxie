@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PureIME v1.0.4 离线全中文词库与联想库构建脚本（仅在 GitHub Actions 打包阶段运行）：
+PureIME v1.0.5 离线全中文词库与联想库构建脚本（仅在 GitHub Actions 打包阶段运行）：
 1. 拉取开源雾凇拼音 (iDvel/rime-ice) 全量中文词库（8105/41448单字 + base + ext + tencent + others）
 2. 融合现代高频聊天词汇提权（覆盖全拼音首字母如 ZH / ZD / ZML / SM / NH / WSM 等日常口语词）
 3. 生成只读 SQLite 拼音/简拼库: app/src/main/assets/pinyin.db (最高 38 万词条)

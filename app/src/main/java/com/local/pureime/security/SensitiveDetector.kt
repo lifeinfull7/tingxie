@@ -18,10 +18,6 @@ object SensitiveDetector {
         "com.pingan.paces.ccms"        // 平安口袋银行
     )
 
-    /**
-     * isPassword: 仅密码框/PIN框为 true -> 强制直出字符，禁用拼音组合
-     * isSensitive: 密码框/无痕模式/银行黑名单均为 true -> 禁语音、禁个人词频学习、禁历史记忆，但非密码框仍可正常离线打中文
-     */
     data class DetectionResult(
         val isSensitive: Boolean,
         val isPassword: Boolean,

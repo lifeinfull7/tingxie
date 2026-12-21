@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -39,6 +40,8 @@ class MainActivity : Activity() {
     private lateinit var voiceReplaceInput: EditText
     private lateinit var customPredictInput: EditText
     private lateinit var blacklistInput: EditText
+    private lateinit var autoStopCheck: CheckBox
+    private lateinit var voiceReplaceCheck: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,7 +56,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "净音输入法 · 离线全中文一体版 v1.0.4"
+            text = "净音输入法 · 离线全中文一体版 v1.0.5"
             textSize = 20f
             setTextColor(Color.WHITE)
         })
@@ -88,16 +91,17 @@ class MainActivity : Activity() {
         })
         root.addView(setupRow)
 
-        root.addView(sectionTitle("现场验收（试打中文 zh/zd/zml、长按 ⌫ 加速删字、语音、密码熔断）"))
+        // 现场测试区
+        root.addView(sectionTitle("现场验收（零闪烁打字 / 长句语音面板 / 英文大写固定 / 无自动纠错）"))
         root.addView(EditText(this).apply {
-            hint = "普通输入框：试打 zh、zd、zml、长按⌫疾速删字，或点“语音”说话"
+            hint = "普通测试框：试打 zh/zd/zml、双击⇧固定大写、点“语音面板”说长普通话"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             background = cardBg("#1C2028")
             setPadding(dp(12), dp(10), dp(12), dp(10))
         })
         root.addView(EditText(this).apply {
-            hint = "密码输入框：点击此处应立即触发红色“安全熔断”并禁语音"
+            hint = "密码测试框：点击此处立即触发红色安全熔断"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -109,22 +113,51 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         })
 
-        root.addView(sectionTitle("离线语音同音纠错表（每行 错词=正词，AES 加密存储）"))
+        // 语音与纠错开关（均默认关闭，严格不自动纠错、不中途截断长句）
+        root.addView(sectionTitle("语音与纠错行为开关（默认全部关闭）"))
+        val settings = CryptoStore.loadSettings(this)
+
+        autoStopCheck = CheckBox(this).apply {
+            text = "说话停顿 3.5 秒自动结束录音（建议保持关闭，防止说长句中途换气被截断）"
+            isChecked = settings.voiceAutoStopOnSilence
+            setTextColor(Color.parseColor("#E5E7EB"))
+            textSize = 13f
+            setOnCheckedChangeListener { _, checked ->
+                val cur = CryptoStore.loadSettings(this@MainActivity)
+                CryptoStore.saveSettings(this@MainActivity, cur.copy(voiceAutoStopOnSilence = checked))
+            }
+        }
+        root.addView(autoStopCheck)
+
+        voiceReplaceCheck = CheckBox(this).apply {
+            text = "启用下方手动语音替换表（默认关闭，严格不做任何自动纠错或自动改字）"
+            isChecked = settings.enableVoiceReplaceRules
+            setTextColor(Color.parseColor("#E5E7EB"))
+            textSize = 13f
+            setOnCheckedChangeListener { _, checked ->
+                val cur = CryptoStore.loadSettings(this@MainActivity)
+                CryptoStore.saveSettings(this@MainActivity, cur.copy(enableVoiceReplaceRules = checked))
+            }
+        }
+        root.addView(voiceReplaceCheck)
+
+        // 手动语音替换表（仅勾选上方开关才生效）
+        root.addView(sectionTitle("可选：手动语音词替换表（每行 旧词=新词，不勾选上方开关不生效）"))
         voiceReplaceInput = EditText(this).apply {
-            hint = "例如：\n讯飞=讯飞\n小企鹅=小企鹅"
+            hint = "例如：\n讯飞=讯飞"
             setHintTextColor(Color.parseColor("#6B7280"))
             setText(CryptoStore.loadVoiceReplacesRaw(this@MainActivity))
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 13f
-            minLines = 3
+            minLines = 2
             gravity = Gravity.TOP or Gravity.START
             background = cardBg("#1C2028")
             setPadding(dp(12), dp(10), dp(12), dp(10))
         }
         root.addView(voiceReplaceInput)
-        root.addView(makeActionButton("保存语音纠错表", "#2563EB", 0f) {
+        root.addView(makeActionButton("保存替换表", "#2563EB", 0f) {
             CryptoStore.saveVoiceReplacesRaw(this, voiceReplaceInput.text.toString())
-            Toast.makeText(this, "语音同音纠错表已加密保存", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已加密保存", Toast.LENGTH_SHORT).show()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -132,6 +165,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         })
 
+        // 自定义下文联想扩展
         root.addView(sectionTitle("自定义下文联想置顶（每行 前词=词1,词2,词3）"))
         customPredictInput = EditText(this).apply {
             hint = "例如：\n怎么了=宝宝,老婆,媳妇,小可爱,姐姐"
@@ -155,6 +189,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         })
 
+        // 私有直输短语
         root.addView(sectionTitle("私有直输短语（AES-GCM 本地加密，commitText 上屏不走剪贴板）"))
         val addRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -189,6 +224,7 @@ class MainActivity : Activity() {
         root.addView(phrasesListContainer)
         refreshPhrasesList()
 
+        // 敏感应用黑名单
         root.addView(sectionTitle("敏感应用熔断黑名单（每行一个包名）"))
         blacklistInput = EditText(this).apply {
             setText(CryptoStore.loadBlacklist(this@MainActivity).joinToString("\n"))
@@ -268,7 +304,7 @@ class MainActivity : Activity() {
             val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
             Toast.makeText(
                 this,
-                if (granted) "离线录音权限已开启，可直接在键盘点“语音”说话" else "未授予录音权限，离线语音暂不可用",
+                if (granted) "离线录音权限已开启，可直接在键盘点“语音”或“语音面板”说话" else "未授予录音权限，离线语音暂不可用",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -305,7 +341,7 @@ class MainActivity : Activity() {
                     append(" | 下文联想 ")
                     append(if (bCount > 0) "$bCount 条" else "未就绪")
                     append("\n离线语音模型：")
-                    append(if (hasAsr) "SenseVoice-Small INT8 已内置（纯离线）" else "未内置")
+                    append(if (hasAsr) "SenseVoice-Small INT8 已内置（支持90秒长句分段）" else "未内置")
                 }
             }
         }.start()
@@ -327,7 +363,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 本地加密：AndroidKeyStore AES-256-GCM")
+            append("✓ 本地加密：AndroidKeyStore AES-256-GCM · 严格无自动纠错")
         }
     }
 

@@ -7,15 +7,22 @@ import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
+/**
+ * 纯内存 16kHz PCM 长语音离线录音器（最高支持 90 秒连续普通话）：
+ * - 默认不提前静音截断（彻底解决说长句中途换气只识别开头的问题）
+ * - 可按需开启“3.5秒长停顿自动断句”
+ * - 实时输出归一化音量 0..1 驱动语音面板波形条，绝不写磁盘
+ */
 class VoiceRecorder {
 
     companion object {
         const val SAMPLE_RATE = 16000
-        private const val MAX_SECONDS = 30
+        private const val MAX_SECONDS = 90
         private const val MAX_SAMPLES = SAMPLE_RATE * MAX_SECONDS
-        private const val SPEECH_RMS_THRESHOLD = 0.015f
-        private const val AUTO_STOP_SILENCE_MS = 1800L
-        private const val MIN_SPEECH_MS_BEFORE_AUTO_STOP = 500L
+        private const val SPEECH_RMS_THRESHOLD = 0.008f
+        private const val TRIM_RMS_THRESHOLD = 0.004f
+        private const val AUTO_STOP_SILENCE_MS = 3500L
+        private const val MIN_SPEECH_MS_BEFORE_AUTO_STOP = 900L
     }
 
     private val isRecording = AtomicBoolean(false)
@@ -23,14 +30,15 @@ class VoiceRecorder {
     private var audioRecord: AudioRecord? = null
 
     private val lock = Any()
-    private var pcmBuffer = FloatArray(SAMPLE_RATE * 10)
+    private var pcmBuffer = FloatArray(SAMPLE_RATE * 15)
     private var sampleCount = 0
 
     fun isActive(): Boolean = isRecording.get()
 
     @SuppressLint("MissingPermission")
     fun start(
-        onProgress: (seconds: Float, speaking: Boolean) -> Unit,
+        autoStopOnSilence: Boolean,
+        onProgress: (seconds: Float, level: Float, speaking: Boolean) -> Unit,
         onAutoSilenceStop: () -> Unit,
         onError: (String) -> Unit
     ): Boolean {
@@ -47,35 +55,24 @@ class VoiceRecorder {
             return false
         }
 
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                SAMPLE_RATE,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                maxOf(minBufBytes * 2, SAMPLE_RATE)
-            )
-        } catch (e: Exception) {
-            isRecording.set(false)
-            onError("麦克风打开失败: ${e.message}")
-            return false
-        }
+        // 优先使用 MIC 获得更稳定的人声增益，避免部分机型 VOICE_RECOGNITION 降噪过狠截断尾音
+        val recorder = tryCreateRecorder(MediaRecorder.AudioSource.MIC, minBufBytes)
+            ?: tryCreateRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, minBufBytes)
 
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
+        if (recorder == null) {
             isRecording.set(false)
             onError("麦克风未就绪，请检查录音权限")
             return false
         }
 
         synchronized(lock) {
-            pcmBuffer = FloatArray(SAMPLE_RATE * 10)
+            pcmBuffer = FloatArray(SAMPLE_RATE * 15)
             sampleCount = 0
         }
 
         audioRecord = recorder
         workerThread = Thread({
-            val chunk = ShortArray(1600)
+            val chunk = ShortArray(1600) // 100ms 帧
             var hasHeardSpeech = false
             var speechDurationMs = 0L
             var trailingSilenceMs = 0L
@@ -115,6 +112,7 @@ class VoiceRecorder {
                     }
 
                     val rms = sqrt(sumSq / read).toFloat()
+                    val level = (rms * 10f).coerceIn(0f, 1f)
                     val frameMs = (read * 1000L) / SAMPLE_RATE
                     val speaking = rms >= SPEECH_RMS_THRESHOLD
 
@@ -127,9 +125,10 @@ class VoiceRecorder {
                     }
 
                     val sec = synchronized(lock) { sampleCount.toFloat() / SAMPLE_RATE }
-                    onProgress(sec, speaking)
+                    onProgress(sec, level, speaking)
 
-                    if (hasHeardSpeech &&
+                    if (autoStopOnSilence &&
+                        hasHeardSpeech &&
                         speechDurationMs >= MIN_SPEECH_MS_BEFORE_AUTO_STOP &&
                         trailingSilenceMs >= AUTO_STOP_SILENCE_MS
                     ) {
@@ -162,10 +161,29 @@ class VoiceRecorder {
         return true
     }
 
+    @SuppressLint("MissingPermission")
+    private fun tryCreateRecorder(source: Int, minBufBytes: Int): AudioRecord? {
+        return try {
+            val r = AudioRecord(
+                source,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBufBytes * 2, SAMPLE_RATE)
+            )
+            if (r.state == AudioRecord.STATE_INITIALIZED) r else {
+                r.release()
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun stopAndTakeSamples(): FloatArray {
         isRecording.set(false)
         try {
-            workerThread?.join(600L)
+            workerThread?.join(700L)
         } catch (_: Exception) {
         }
         workerThread = null
@@ -176,13 +194,13 @@ class VoiceRecorder {
             sampleCount = 0
             copy
         }
-        return trimSilence(raw)
+        return trimSilenceSafely(raw)
     }
 
     fun cancelAndWipe() {
         isRecording.set(false)
         try {
-            workerThread?.join(400L)
+            workerThread?.join(450L)
         } catch (_: Exception) {
         }
         workerThread = null
@@ -192,9 +210,12 @@ class VoiceRecorder {
         }
     }
 
-    private fun trimSilence(samples: FloatArray): FloatArray {
+    /**
+     * 温和裁剪首尾静音，绝不误切轻声长句尾音；若整体声音偏轻则完整保留原始录音。
+     */
+    private fun trimSilenceSafely(samples: FloatArray): FloatArray {
         if (samples.size < SAMPLE_RATE / 4) return FloatArray(0)
-        val win = 400
+        val win = 400 // 25ms
         var firstSpeech = -1
         var lastSpeech = -1
         var idx = 0
@@ -205,14 +226,17 @@ class VoiceRecorder {
                 sumSq += (v * v).toDouble()
             }
             val rms = sqrt(sumSq / win).toFloat()
-            if (rms >= SPEECH_RMS_THRESHOLD * 0.7f) {
+            if (rms >= TRIM_RMS_THRESHOLD) {
                 if (firstSpeech < 0) firstSpeech = idx
                 lastSpeech = idx + win
             }
             idx += win
         }
-        if (firstSpeech < 0 || lastSpeech <= firstSpeech) return FloatArray(0)
-        val pad = SAMPLE_RATE / 5
+        // 如果录音超过 0.5 秒但声音偏轻，直接保留完整音频交给模型识别，不丢弃尾音
+        if (firstSpeech < 0 || lastSpeech <= firstSpeech) {
+            return if (samples.size >= SAMPLE_RATE / 2) samples else FloatArray(0)
+        }
+        val pad = (SAMPLE_RATE * 2) / 5 // 首尾各留 400ms 保护缓冲
         val start = maxOf(0, firstSpeech - pad)
         val end = minOf(samples.size, lastSpeech + pad)
         return samples.copyOfRange(start, end)

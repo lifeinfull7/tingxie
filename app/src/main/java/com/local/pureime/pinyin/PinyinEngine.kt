@@ -86,7 +86,7 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 1. 精确全拼匹配（O(logN) 毫秒级，如 a->啊, zenmele->怎么了, nihao->你好）
+        // 1. 精确全拼匹配
         database.rawQuery(
             "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 40",
             arrayOf(input)
@@ -98,7 +98,7 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 2. 精确简拼匹配（单字母如 z->在/这/中；双字母如 zh/zd；多字母如 zml/wsm，严格命中索引 <1ms）
+        // 2. 精确简拼匹配（单字、zh/zd 双字、zml/wsm 多字均走索引毫秒级返回）
         database.rawQuery(
             "SELECT word, freq FROM words WHERE initials = ? ORDER BY freq DESC LIMIT 60",
             arrayOf(input)
@@ -110,7 +110,7 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 2.5 混合声母简拼匹配（如 zhd -> zd 知道/真的；shm -> sm 什么）
+        // 2.5 混合声母简拼匹配（如 zhd -> zd；shm -> sm）
         if (input.length >= 3 && (input.contains("zh") || input.contains("ch") || input.contains("sh"))) {
             val collapsed = collapseRetroflex(input)
             if (collapsed != input && collapsed.length >= 2) {
@@ -127,7 +127,7 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 3. 当精确全拼+简拼候选不足 20 条时，再做前缀区间扫描（避免 1~2 字母扫数万行导致卡顿）
+        // 3. 候选不足时补充前缀区间扫描
         val upperBound = nextPrefix(input)
         if (input.length >= 2 && bestMap.size < 20 && upperBound != null) {
             database.rawQuery(
@@ -155,7 +155,7 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 4. 长拼音整句贪心切分 + 最长前缀逐词上屏
+        // 4. 长拼音整句贪心切分 + 前缀逐词上屏（严格按用户输入原样切分，绝不做强行自动纠错）
         if (input.length >= 4) {
             val sentence = buildGreedySentence(database, input)
             if (sentence != null && sentence.length >= 2 && !bestMap.containsKey(sentence)) {

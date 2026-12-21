@@ -6,8 +6,22 @@ import com.local.pureime.data.OfflineAssetExtractor
 import com.local.pureime.security.CryptoStore
 import java.lang.reflect.Constructor
 import java.lang.reflect.Method
+import kotlin.math.sqrt
 
+/**
+ * SenseVoice-Small (INT8) 纯离线语音引擎：
+ * - 新增【长语音智能能量谷底分段解码】：超过 18 秒的长普通话自动在停顿气口切分（每段 12~20 秒），
+ *   逐段解码后无缝拼接，彻底解决长句只识别开头、后半段丢失的问题
+ * - 默认严格原样输出识别结果，不自动纠错改字（仅当用户主动开启替换表时才应用）
+ */
 class SherpaSenseVoiceEngine(private val context: Context) {
+
+    companion object {
+        private const val SR = VoiceRecorder.SAMPLE_RATE
+        private const val MAX_SINGLE_CHUNK_SAMPLES = SR * 18
+        private const val MIN_SPLIT_OFFSET = SR * 11
+        private const val MAX_SPLIT_OFFSET = SR * 19
+    }
 
     private var recognizerObj: Any? = null
     private var createStreamMethod: Method? = null
@@ -60,7 +74,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
             setProp(modelConfig, listOf("setDebug"), "debug", false)
 
             val featConfig = createDefaultInstance("com.k2fsa.sherpa.onnx.FeatureConfig")
-            setProp(featConfig, listOf("setSampleRate"), "sampleRate", VoiceRecorder.SAMPLE_RATE)
+            setProp(featConfig, listOf("setSampleRate"), "sampleRate", SR)
             setProp(featConfig, listOf("setFeatureDim"), "featureDim", 80)
 
             val recConfig = createDefaultInstance("com.k2fsa.sherpa.onnx.OfflineRecognizerConfig")
@@ -87,37 +101,110 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     }
 
     @Synchronized
-    fun transcribe(samples: FloatArray): Result<String> {
+    fun transcribe(
+        samples: FloatArray,
+        onChunkProgress: ((current: Int, total: Int) -> Unit)? = null
+    ): Result<String> {
         if (samples.isEmpty()) return Result.success("")
         val rec = recognizerObj ?: return Result.failure(IllegalStateException("引擎尚未加载"))
+
+        val chunks = splitLongAudio(samples)
+        val merged = StringBuilder()
+
         return try {
-            val stream = createStreamMethod!!.invoke(rec)!!
-            try {
-                val accept = stream.javaClass.getMethod(
-                    "acceptWaveform",
-                    FloatArray::class.java,
-                    Int::class.java
-                )
-                accept.invoke(stream, samples, VoiceRecorder.SAMPLE_RATE)
-                decodeMethod!!.invoke(rec, stream)
-                val resultObj = getResultMethod!!.invoke(rec, stream)!!
-                val rawText = readResultText(resultObj)
-                val cleaned = postProcessText(rawText)
-                Result.success(cleaned)
-            } finally {
-                try {
-                    stream.javaClass.methods.firstOrNull {
-                        it.name == "release" && it.parameterTypes.isEmpty()
-                    }?.invoke(stream)
-                } catch (_: Exception) {
+            for (idx in chunks.indices) {
+                val chunk = chunks[idx]
+                if (chunks.size > 1) {
+                    onChunkProgress?.invoke(idx + 1, chunks.size)
                 }
-                samples.fill(0f)
+                val part = decodeSingleChunk(rec, chunk)
+                chunk.fill(0f)
+                if (part.isNotEmpty()) {
+                    merged.append(part)
+                }
             }
+            val finalText = postProcessText(merged.toString())
+            Result.success(finalText)
         } catch (e: Throwable) {
-            samples.fill(0f)
             val root = e.cause ?: e
             Result.failure(RuntimeException("离线识别失败: ${root.message}", root))
+        } finally {
+            samples.fill(0f)
+            for (c in chunks) {
+                c.fill(0f)
+            }
         }
+    }
+
+    private fun decodeSingleChunk(rec: Any, chunk: FloatArray): String {
+        if (chunk.isEmpty()) return ""
+        val stream = createStreamMethod!!.invoke(rec)!!
+        return try {
+            val accept = stream.javaClass.getMethod(
+                "acceptWaveform",
+                FloatArray::class.java,
+                Int::class.java
+            )
+            accept.invoke(stream, chunk, SR)
+            decodeMethod!!.invoke(rec, stream)
+            val resultObj = getResultMethod!!.invoke(rec, stream)!!
+            val rawText = readResultText(resultObj)
+            tagRegex.replace(rawText, "").trim()
+        } finally {
+            try {
+                stream.javaClass.methods.firstOrNull {
+                    it.name == "release" && it.parameterTypes.isEmpty()
+                }?.invoke(stream)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * 超过 18 秒的长普通话：在 11s~19s 区间内寻找音量最低的气口停顿点切分，
+     * 保证每段都在 SenseVoice 最佳识别窗口内，完整识别到最后一个字。
+     */
+    private fun splitLongAudio(samples: FloatArray): List<FloatArray> {
+        if (samples.size <= MAX_SINGLE_CHUNK_SAMPLES) {
+            return listOf(samples.copyOf())
+        }
+        val list = ArrayList<FloatArray>()
+        var start = 0
+        val win = 1600 // 100ms 能量检测窗
+        val step = 800 // 50ms 步进
+
+        while (start < samples.size) {
+            val remain = samples.size - start
+            if (remain <= MAX_SINGLE_CHUNK_SAMPLES) {
+                list.add(samples.copyOfRange(start, samples.size))
+                break
+            }
+            val searchStart = start + MIN_SPLIT_OFFSET
+            val searchEnd = minOf(samples.size - win, start + MAX_SPLIT_OFFSET)
+            var bestCut = minOf(samples.size, start + MAX_SINGLE_CHUNK_SAMPLES)
+            var minRms = Float.MAX_VALUE
+
+            var pos = searchStart
+            while (pos < searchEnd) {
+                var sumSq = 0.0
+                for (i in pos until pos + win) {
+                    val v = samples[i]
+                    sumSq += (v * v).toDouble()
+                }
+                val rms = sqrt(sumSq / win).toFloat()
+                if (rms < minRms) {
+                    minRms = rms
+                    bestCut = pos + win / 2
+                }
+                pos += step
+            }
+            if (bestCut <= start + SR) {
+                bestCut = minOf(samples.size, start + MAX_SINGLE_CHUNK_SAMPLES)
+            }
+            list.add(samples.copyOfRange(start, bestCut))
+            start = bestCut
+        }
+        return list
     }
 
     @Synchronized
@@ -133,6 +220,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     private fun postProcessText(raw: String): String {
         var text = tagRegex.replace(raw, "").trim()
         if (text.isEmpty()) return ""
+        // 严格尊重“不能自动纠错”：仅当用户在主界面主动开启替换表时才执行替换
         val replaces = CryptoStore.loadVoiceReplacePairs(context)
         for ((from, to) in replaces) {
             if (text.contains(from)) {
