@@ -150,9 +150,9 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 1. 顶部单行固定高度 40dp 栏（已移除独立状态栏：空闲显示工具栏，打字/联想/搜表情原位切换候选条，录音/提示瞬时浮显）
+    // 1. 顶部双固定高度栏（topCandidateSlot 36dp 常驻占高不收缩，彻底根治打字/点✕时的窗口跳动闪烁）
     private lateinit var rootContainer: LinearLayout
-    private lateinit var topStripFrame: FrameLayout
+    private lateinit var topCandidateSlot: FrameLayout
     private lateinit var topBarFrame: FrameLayout
     private lateinit var iconToolbar: LinearLayout
     private lateinit var tbMenuBtn: ImageButton
@@ -309,10 +309,10 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var clipListContainer: LinearLayout
     private var cachedVaultClips: List<VaultClipItem> = emptyList()
 
-    // 精准光标编辑面板（右列4格: 全选→剪切 / 复制 / 粘贴 / ⌫；选择点击后直接方向自动选）
+    // 精准光标编辑面板（右列4格：全选/剪切、复制、粘贴、⌫；选择直选不搞开关）
     private lateinit var cursorEditOverlay: LinearLayout
     private lateinit var cursorSelectToggleBtn: Button
-    private lateinit var cursorSelectAllOrCutBtn: Button
+    private lateinit var cursorSelectAllCutBtn: Button
     private val cursorPrimaryBtns = ArrayList<Button>()
     private val cursorFuncBtns = ArrayList<Button>()
     private lateinit var cursorBackBtn: Button
@@ -373,7 +373,6 @@ class PureInputMethodService : InputMethodService() {
     private var isPasswordLocked = false
     private var sensitiveReason = ""
     private var isTranscribing = false
-    private var voiceStartUptimeMs = 0L
     private var voiceAutoStopOnSilence = false
     private var decoyClipboardGuard = true
 
@@ -430,10 +429,10 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 搜索表情成功后自动清空原搜索词，只陈列表情，方便直接输入新词重新搜索
-    private val emojiSearchAutoClearRunnable = Runnable {
-        if (isEmojiSearchMode && emojiSearchQuery.isNotEmpty() && activeEmojiSearchResults.isNotEmpty()) {
-            clearEmojiSearchQueryKeepingResults()
+    // 表情搜索成功后自动清空原搜索汉字，仅保留匹配表情陈列，可直接输入新汉字重新搜索
+    private val emojiSearchSettleClearRunnable = Runnable {
+        if (isEmojiSearchMode && activeEmojiSearchResults.isNotEmpty() && emojiSearchQuery.isNotEmpty()) {
+            clearEmojiSearchTextKeepResults()
         }
     }
 
@@ -547,22 +546,16 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 顶部永久固定高度候选/表情结果条（永远占据固定高度，打字、点✕、搜表情均零高度跳变、彻底消除键盘闪烁）
+        // 1. 固定高度 36dp 顶槽（常驻占高永不收缩，彻底根治点击键盘与关闭✕的闪烁；放候选词条 / 表情搜索框）
         buildIconToolbar()
         buildCandidateAndStatusBar()
         buildEmojiSearchResultBar()
-        topStripFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(36)
-            ).apply { bottomMargin = dp(2) }
-            addView(candidateRowWrapper)
-            addView(emojiSearchResultBar)
-        }
-        rootContainer.addView(topStripFrame)
+        topCandidateSlot.addView(candidateRowWrapper)
+        topCandidateSlot.addView(emojiSearchHeaderRow)
+        topBarFrame.addView(emojiSearchResultBar)
+        rootContainer.addView(topCandidateSlot)
 
-        // 2. 顶部工具栏（常驻可见不遮挡；仅谷歌式表情搜索或语音录音时瞬时切换）
+        // 2. 固定高度 40dp 工具栏槽（常驻工具栏图标不被候选词遮挡；搜表情时显示表情结果条）
         rootContainer.addView(topBarFrame)
 
         // 2. 固定高度主体区 FrameLayout（严格锁死高度，杜绝滚动面板撑满全屏）
@@ -675,6 +668,7 @@ class PureInputMethodService : InputMethodService() {
         exitEmojiSearchMode(showIdle = false)
         pendingVoiceForTranslate = false
         isCursorSelectMode = false
+        isSelectAllCutReady = false
         CursorController.resetAnchor()
         sessionCommittedPrefix = ""
         expandedSelectedSyllable = null
@@ -747,6 +741,7 @@ class PureInputMethodService : InputMethodService() {
         sessionCommittedPrefix = ""
         expandedSelectedSyllable = null
         isCursorSelectMode = false
+        isSelectAllCutReady = false
         CursorController.resetAnchor()
         showBodyPanel(BodyPanel.QWERTY)
         showIdleStatusView()
@@ -870,7 +865,7 @@ class PureInputMethodService : InputMethodService() {
                     setOnLongClickListener {
                         exitEmojiSearchMode(showIdle = false)
                         pendingVoiceForTranslate = false
-                        openVoicePanelAndListen(autoStart = false)
+                        openVoicePanelAndListen(autoStart = true)
                         true
                     }
                 }
@@ -928,7 +923,7 @@ class PureInputMethodService : InputMethodService() {
                     showBodyPanel(BodyPanel.QWERTY)
                 } else {
                     pendingVoiceForTranslate = false
-                    openVoicePanelAndListen(autoStart = false)
+                    openVoicePanelAndListen(autoStart = true)
                 }
             }
             ToolbarCatalog.ID_SKIN -> {
@@ -985,9 +980,6 @@ class PureInputMethodService : InputMethodService() {
 
         fun styleIcon(btn: ImageButton, isActive: Boolean, customColor: Int? = null, alphaVal: Float = 1f) {
             val tint = customColor ?: if (isActive) activeTint else normalTint
-            val desiredKey = "${t.id}|$isActive|$tint|$alphaVal"
-            if (btn.tag == desiredKey) return
-            btn.tag = desiredKey
             btn.setColorFilter(tint, PorterDuff.Mode.SRC_IN)
             btn.alpha = alphaVal
             btn.background = keyBg(
@@ -1069,7 +1061,7 @@ class PureInputMethodService : InputMethodService() {
             },
             MenuSpec(ToolbarCatalog.ID_VOICE_PANEL, "大屏语音", R.drawable.ic_tb_voice_panel) {
                 pendingVoiceForTranslate = false
-                openVoicePanelAndListen(autoStart = false)
+                openVoicePanelAndListen(autoStart = true)
             },
             MenuSpec(ToolbarCatalog.ID_TRADITIONAL, "繁体输入", R.drawable.ic_tb_traditional) {
                 toggleTraditionalInputMode()
@@ -1709,6 +1701,14 @@ class PureInputMethodService : InputMethodService() {
     // ==================== 5. 候选词条 / 展开触发按钮 / 状态速览条 ====================
 
     private fun buildCandidateAndStatusBar() {
+        topCandidateSlot = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply { bottomMargin = dp(2) }
+        }
+
         topBarFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor(currentTheme.rootBg))
             layoutParams = LinearLayout.LayoutParams(
@@ -1720,12 +1720,12 @@ class PureInputMethodService : InputMethodService() {
         // 层 1：工具栏（默认显示）
         topBarFrame.addView(iconToolbar)
 
-        // 独立候选词横条（放置在永久固定高度 topStripFrame 内，显隐不改变窗口总高，彻底零闪烁）
+        // 独立候选词横条（常驻 topCandidateSlot 内，位于工具栏正上方，显隐零高度变化绝不闪烁）
         candidateRowWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
-            visibility = View.INVISIBLE
+            visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -1825,7 +1825,6 @@ class PureInputMethodService : InputMethodService() {
 
         statusStopVoiceBtn = makeMiniPill("停止", "#DC2626") {
             if (voiceRecorder.isActive()) {
-                if (SystemClock.uptimeMillis() - voiceStartUptimeMs < 750L) return@makeMiniPill
                 finishVoiceAndTranscribe()
             }
         }.apply {
@@ -1861,7 +1860,7 @@ class PureInputMethodService : InputMethodService() {
             minWidth = 0
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply { marginEnd = dp(6) }
             setOnClickListener {
                 exitEmojiSearchMode(showIdle = false)
                 showBodyPanel(BodyPanel.EMOJI)
@@ -1873,7 +1872,7 @@ class PureInputMethodService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             background = roundedBg(currentTheme.keyNormalBg, 17)
             setPadding(dp(10), 0, dp(4), 0)
-            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+            layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f)
         }
 
         emojiSearchQueryText = TextView(this).apply {
@@ -1915,7 +1914,6 @@ class PureInputMethodService : InputMethodService() {
         emojiSearchPillBox.addView(emojiSearchClearBtn)
         emojiSearchHeaderRow.addView(emojiSearchBackBtn)
         emojiSearchHeaderRow.addView(emojiSearchPillBox)
-        topBarFrame.addView(emojiSearchHeaderRow)
     }
 
     private fun buildEmojiSearchResultBar() {
@@ -1939,10 +1937,7 @@ class PureInputMethodService : InputMethodService() {
                 setOnClickListener {
                     if (idx in activeEmojiSearchResults.indices) {
                         commitEmojiAndRecord(activeEmojiSearchResults[idx].emoji)
-                        // 点选匹配表情后立即清空搜索词，保留当前表情列表，可继续连发或直接输新词重搜
-                        if (emojiSearchQuery.isNotEmpty()) {
-                            clearEmojiSearchQueryKeepingResults()
-                        }
+                        clearEmojiSearchTextKeepResults()
                     }
                 }
             }
@@ -2095,12 +2090,14 @@ class PureInputMethodService : InputMethodService() {
             renderToolbarCustomizeList()
         }
         if (panel == BodyPanel.CURSOR_EDIT) {
+            isSelectAllCutReady = false
             updateCursorSelectBtnStyle()
-            updateSelectAllOrCutBtnStyle()
+            updateSelectAllCutBtnStyle()
             refreshCursorPreview()
         } else {
-            resetSelectAllCutState()
-            clearCursorSelectionMode()
+            isSelectAllCutReady = false
+            isCursorSelectMode = false
+            CursorController.resetAnchor()
             stopCursorRepeat()
         }
         if (panel == BodyPanel.SYMBOL) {
@@ -2143,6 +2140,7 @@ class PureInputMethodService : InputMethodService() {
         if (activePanel == BodyPanel.CURSOR_EDIT) {
             uiHandler.postDelayed({ refreshCursorPreview() }, 35L)
         }
+        flashStatus("已安全粘贴最近复制(${latest.text.length}字)", currentTheme.statusNormalText)
     }
 
     private fun buildCursorEditOverlay() {
@@ -2168,21 +2166,69 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
-        // 4 行 × 5 列严格等宽等高布局：
-        // 左列4格：选择 / 文首 / 文尾 / 返回
-        // 中间3列：纯四向十字方向键 (↑↓←→) 围绕等大「长按滑控」，底行两侧放 词← / 词→
-        // 右列4格：全选(点完变剪切) / 复制 / 粘贴(安全粘贴) / ⌫(X)
+        // 已移除顶部实时插入点预览条界面，所有光标定位与编辑功能完整保留
+        // 4 行 × 5 列严格等宽等高布局：真四向十字方向键 (↑↓←→) 居中围绕等大的「长按滑控」
 
-        // Row 1: 选择 | (空) | ↑ | (空) | 全选(→剪切)
+        // Row 1: 文首 | 词← | 词→ | 文尾 | 全选(按后自动变成剪切)
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
+        val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
+        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
+
+        val wordRightBtn = makeCompactCursorBtn("词→", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
+
+        val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
+        cursorSelectAllCutBtn = makeCompactCursorBtn("全选", 11.5f, true) {
+            if (!isSelectAllCutReady) {
+                currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+                isSelectAllCutReady = true
+                isCursorSelectMode = false
+                updateSelectAllCutBtnStyle()
+                updateCursorSelectBtnStyle()
+                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
+            } else {
+                performSafeCopyOrCut(isCut = true, allowWholeFallback = true)
+                isSelectAllCutReady = false
+                isCursorSelectMode = false
+                CursorController.resetAnchor()
+                updateSelectAllCutBtnStyle()
+                updateCursorSelectBtnStyle()
+                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
+            }
+        }
+        cursorFuncBtns.addAll(listOf(homeBtn, wordLeftBtn, wordRightBtn, endBtn))
+        row1.addView(homeBtn)
+        row1.addView(wordLeftBtn)
+        row1.addView(wordRightBtn)
+        row1.addView(endBtn)
+        row1.addView(cursorSelectAllCutBtn)
+        cursorEditOverlay.addView(row1)
+
+        // Row 2: 选择 | (空) | ↑ (正上方) | (空) | 复制
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
         cursorSelectToggleBtn = makeCompactCursorBtn("选择", 11.5f, true) {
-            resetSelectAllCutState()
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
             if (!isCursorSelectMode) {
                 isCursorSelectMode = true
-                CursorController.beginSelection(currentInputConnection)
+                CursorController.captureAnchor(currentInputConnection)
             } else {
                 isCursorSelectMode = false
                 CursorController.collapseSelection(currentInputConnection)
@@ -2193,40 +2239,27 @@ class PureInputMethodService : InputMethodService() {
         val upBtn = makeCompactCursorBtn("↑", 16f, false, onClick = null)
         attachRepeatCursorTouch(upBtn, CursorAction.UP)
 
-        cursorSelectAllOrCutBtn = makeCompactCursorBtn("全选", 11.5f, true) {
-            if (isSelectAllCutReady) {
-                // 已按过全选 -> 当前按钮为“剪切”，直接执行安全剪切并恢复为“全选”
-                performSafeCopyOrCut(isCut = true)
-                resetSelectAllCutState()
-                clearCursorSelectionMode()
-                uiHandler.postDelayed({ refreshCursorPreview() }, 35L)
-            } else {
-                // 点击“全选” -> 全选文本，并立即将按钮变为“剪切”
-                clearCursorSelectionMode()
-                currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
-                isSelectAllCutReady = true
-                updateSelectAllOrCutBtnStyle()
-                uiHandler.postDelayed({ refreshCursorPreview() }, 35L)
-            }
+        val safeCopyBtn = makeCompactCursorBtn("复制", 11.5f, true) {
+            performSafeCopyOrCut(isCut = false)
+            isSelectAllCutReady = false
+            isCursorSelectMode = false
+            CursorController.resetAnchor()
+            updateSelectAllCutBtnStyle()
+            updateCursorSelectBtnStyle()
         }
-
+        cursorFuncBtns.add(safeCopyBtn)
         cursorPrimaryBtns.add(upBtn)
-        row1.addView(cursorSelectToggleBtn)
-        row1.addView(makeGridSpacer())
-        row1.addView(upBtn)
-        row1.addView(makeGridSpacer())
-        row1.addView(cursorSelectAllOrCutBtn)
-        cursorEditOverlay.addView(row1)
+        row2.addView(cursorSelectToggleBtn)
+        row2.addView(makeGridSpacer())
+        row2.addView(upBtn)
+        row2.addView(makeGridSpacer())
+        row2.addView(safeCopyBtn)
+        cursorEditOverlay.addView(row2)
 
-        // Row 2: 文首 | ← | 长按滑控 (居中且与复制等完全同大小) | → | 复制
-        val row2 = LinearLayout(this).apply {
+        // Row 3: (空) | ← (正左) | 长按滑控 (正中，与复制等按钮完全同尺寸) | → (正右) | 粘贴
+        val row3 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
-            resetSelectAllCutState()
-            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
-            refreshCursorPreview()
         }
         val leftBtn = makeCompactCursorBtn("←", 16f, false, onClick = null)
         attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
@@ -2240,73 +2273,42 @@ class PureInputMethodService : InputMethodService() {
         val rightBtn = makeCompactCursorBtn("→", 16f, false, onClick = null)
         attachRepeatCursorTouch(rightBtn, CursorAction.RIGHT)
 
-        val safeCopyBtn = makeCompactCursorBtn("复制", 11.5f, true) {
-            performSafeCopyOrCut(isCut = false)
-            resetSelectAllCutState()
-            clearCursorSelectionMode()
-        }
-
-        cursorFuncBtns.addAll(listOf(homeBtn, safeCopyBtn))
-        cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
-        row2.addView(homeBtn)
-        row2.addView(leftBtn)
-        row2.addView(cursorGestureTileBtn)
-        row2.addView(rightBtn)
-        row2.addView(safeCopyBtn)
-        cursorEditOverlay.addView(row2)
-
-        // Row 3: 文尾 | (空) | ↓ | (空) | 粘贴
-        val row3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
-            resetSelectAllCutState()
-            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
-            refreshCursorPreview()
-        }
-        val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
-        attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
-
         val safePasteBtn = makeCompactCursorBtn("粘贴", 11.5f, true) {
-            resetSelectAllCutState()
-            clearCursorSelectionMode()
+            isSelectAllCutReady = false
+            isCursorSelectMode = false
+            CursorController.resetAnchor()
+            updateSelectAllCutBtnStyle()
+            updateCursorSelectBtnStyle()
             performSafePasteLatest()
         }
-
-        cursorFuncBtns.addAll(listOf(endBtn, safePasteBtn))
-        cursorPrimaryBtns.add(downBtn)
-        row3.addView(endBtn)
+        cursorFuncBtns.add(safePasteBtn)
+        cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
         row3.addView(makeGridSpacer())
-        row3.addView(downBtn)
-        row3.addView(makeGridSpacer())
+        row3.addView(leftBtn)
+        row3.addView(cursorGestureTileBtn)
+        row3.addView(rightBtn)
         row3.addView(safePasteBtn)
         cursorEditOverlay.addView(row3)
 
-        // Row 4: 返回 | 词← | (空) | 词→ | ⌫
+        // Row 4: 返回 | (空) | ↓ (正下方) | (空) | ⌫ (X)
         val row4 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         cursorBackBtn = makeCompactCursorBtn("返回", 11.5f, true) {
-            resetSelectAllCutState()
-            clearCursorSelectionMode()
             showBodyPanel(BodyPanel.QWERTY)
         }
-        val wordLeftBtn = makeCompactCursorBtn("词←", 11.5f, true, onClick = null)
-        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
-
-        val wordRightBtn = makeCompactCursorBtn("词→", 11.5f, true, onClick = null)
-        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
+        val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
+        attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
 
         cursorDelBtn = makeCompactCursorBtn("⌫", 15f, true, onClick = null)
         attachRepeatDeleteTouch(cursorDelBtn)
 
-        cursorFuncBtns.addAll(listOf(wordLeftBtn, wordRightBtn))
+        cursorPrimaryBtns.add(downBtn)
         row4.addView(cursorBackBtn)
-        row4.addView(wordLeftBtn)
         row4.addView(makeGridSpacer())
-        row4.addView(wordRightBtn)
+        row4.addView(downBtn)
+        row4.addView(makeGridSpacer())
         row4.addView(cursorDelBtn)
         cursorEditOverlay.addView(row4)
     }
@@ -2345,30 +2347,6 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    private fun clearCursorSelectionMode() {
-        isCursorSelectMode = false
-        CursorController.resetAnchor()
-        updateCursorSelectBtnStyle()
-    }
-
-    private fun resetSelectAllCutState() {
-        if (!isSelectAllCutReady) return
-        isSelectAllCutReady = false
-        updateSelectAllOrCutBtnStyle()
-    }
-
-    private fun updateSelectAllOrCutBtnStyle() {
-        if (!::cursorSelectAllOrCutBtn.isInitialized) return
-        val t = currentTheme
-        cursorSelectAllOrCutBtn.text = if (isSelectAllCutReady) "剪切" else "全选"
-        cursorSelectAllOrCutBtn.setTextColor(Color.parseColor(if (isSelectAllCutReady) t.accentText else t.funcKeyText))
-        cursorSelectAllOrCutBtn.background = keyBg(
-            if (isSelectAllCutReady) t.accentBg else t.funcKeyBg,
-            t.accentPressedBg,
-            6
-        )
-    }
-
     private fun updateCursorSelectBtnStyle() {
         if (!::cursorSelectToggleBtn.isInitialized) return
         val t = currentTheme
@@ -2376,6 +2354,18 @@ class PureInputMethodService : InputMethodService() {
         cursorSelectToggleBtn.setTextColor(Color.parseColor(if (isCursorSelectMode) t.accentText else t.funcKeyText))
         cursorSelectToggleBtn.background = keyBg(
             if (isCursorSelectMode) t.accentBg else t.funcKeyBg,
+            t.accentPressedBg,
+            6
+        )
+    }
+
+    private fun updateSelectAllCutBtnStyle() {
+        if (!::cursorSelectAllCutBtn.isInitialized) return
+        val t = currentTheme
+        cursorSelectAllCutBtn.text = if (isSelectAllCutReady) "剪切" else "全选"
+        cursorSelectAllCutBtn.setTextColor(Color.parseColor(if (isSelectAllCutReady) t.accentText else t.funcKeyText))
+        cursorSelectAllCutBtn.background = keyBg(
+            if (isSelectAllCutReady) t.accentBg else t.funcKeyBg,
             t.accentPressedBg,
             6
         )
@@ -2391,7 +2381,10 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun executeCursorAction(action: CursorAction) {
-        resetSelectAllCutState()
+        if (isSelectAllCutReady) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+        }
         val ic = currentInputConnection
         when (action) {
             CursorAction.LEFT -> CursorController.moveHorizontal(ic, -1, isCursorSelectMode)
@@ -2888,7 +2881,7 @@ class PureInputMethodService : InputMethodService() {
 
     private fun exitEmojiSearchMode(showIdle: Boolean) {
         if (!isEmojiSearchMode) return
-        uiHandler.removeCallbacks(emojiSearchAutoClearRunnable)
+        uiHandler.removeCallbacks(emojiSearchSettleClearRunnable)
         isEmojiSearchMode = false
         emojiSearchQuery.clear()
         emojiSearchTopZh = ""
@@ -2899,8 +2892,12 @@ class PureInputMethodService : InputMethodService() {
         if (showIdle) showIdleStatusView()
     }
 
-    private fun clearEmojiSearchQueryKeepingResults() {
-        uiHandler.removeCallbacks(emojiSearchAutoClearRunnable)
+    /**
+     * 搜索表情成功后清空原搜索汉字/拼音，仅保留匹配表情陈列；
+     * 随后输入任何新词都会直接开启新一轮搜索。
+     */
+    private fun clearEmojiSearchTextKeepResults() {
+        uiHandler.removeCallbacks(emojiSearchSettleClearRunnable)
         emojiSearchQuery.clear()
         emojiSearchTopZh = ""
         if (::emojiSearchQueryText.isInitialized) {
@@ -2913,7 +2910,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun updateEmojiSearchResultsAsync() {
-        uiHandler.removeCallbacks(emojiSearchAutoClearRunnable)
+        uiHandler.removeCallbacks(emojiSearchSettleClearRunnable)
         val q = emojiSearchQuery.toString()
         auxExecutor.execute {
             val extraZh = if (q.isNotEmpty() && q.all { it in 'a'..'z' || it in 'A'..'Z' }) {
@@ -2921,6 +2918,7 @@ class PureInputMethodService : InputMethodService() {
             } else {
                 emptyList()
             }
+            val topZh = extraZh.firstOrNull().orEmpty()
             val matches = if (q.isEmpty()) {
                 val recents = CryptoStore.loadRecentEmojis(applicationContext)
                 if (recents.isNotEmpty()) {
@@ -2933,12 +2931,12 @@ class PureInputMethodService : InputMethodService() {
             }
             uiHandler.post {
                 if (!isEmojiSearchMode || emojiSearchQuery.toString() != q) return@post
-                emojiSearchTopZh = ""
+                emojiSearchTopZh = topZh
                 activeEmojiSearchResults = matches
                 renderEmojiSearchBarInPlace(q, matches)
-                // 搜索表情成功后，停顿片刻自动清除原搜索词，只陈列表情，方便直接输入新词重新搜索
+                // 搜索成功且停顿 1.1 秒后，自动清空原搜索文字只陈列表情，方便直接输入新词重搜
                 if (q.isNotEmpty() && matches.isNotEmpty()) {
-                    uiHandler.postDelayed(emojiSearchAutoClearRunnable, 950L)
+                    uiHandler.postDelayed(emojiSearchSettleClearRunnable, 1100L)
                 }
             }
         }
@@ -2948,13 +2946,13 @@ class PureInputMethodService : InputMethodService() {
         val t = currentTheme
         iconToolbar.visibility = View.GONE
         transientStatusRow.visibility = View.GONE
-        candidateRowWrapper.visibility = View.INVISIBLE
+        candidateRowWrapper.visibility = View.GONE
         emojiSearchHeaderRow.visibility = View.VISIBLE
         emojiSearchResultBar.visibility = View.VISIBLE
         emojiSearchResultBar.scrollTo(0, 0)
 
         if (query.isEmpty()) {
-            emojiSearchQueryText.text = "🔍  搜索表情符号（拼音 / 英文 / 数字）"
+            emojiSearchQueryText.text = "🔍  输入新词搜索表情"
             emojiSearchQueryText.setTextColor(Color.parseColor(t.idleHintText))
             emojiSearchClearBtn.visibility = View.GONE
         } else {
@@ -3209,15 +3207,12 @@ class PureInputMethodService : InputMethodService() {
                 flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
                 return@makeNumpadCell
             }
-            if (isTranscribing) return@makeNumpadCell
+            pendingVoiceForTranslate = true
             if (voiceRecorder.isActive()) {
-                // 防误触防抖：刚开录 750ms 内不提前结束
-                if (SystemClock.uptimeMillis() - voiceStartUptimeMs < 750L) return@makeNumpadCell
                 finishVoiceAndTranscribe()
             } else {
-                pendingVoiceForTranslate = true
                 startVoiceCapture(openVoiceOverlay = false)
-                transResultPreview.text = "🎙 正在聆听中文... 说完后再点下方红色「停止并译」"
+                transResultPreview.text = "正在聆听中文语音... 说完再点“🎙 语音译”或顶栏麦克风即自动翻译"
             }
         }
 
@@ -3253,6 +3248,7 @@ class PureInputMethodService : InputMethodService() {
                 EncryptedClipboardManager.saveToVault(
                     this, transResultText, source = "离线翻译", writeDecoyToSystem = decoyClipboardGuard
                 )
+                flashStatus("译文已加密存入真剪贴板", currentTheme.statusNormalText)
             }
         }
 
@@ -3514,16 +3510,17 @@ class PureInputMethodService : InputMethodService() {
         )
     }
 
-    private fun performSafeCopyOrCut(isCut: Boolean) {
+    private fun performSafeCopyOrCut(isCut: Boolean, allowWholeFallback: Boolean = false) {
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         val captured: String
         val hadSelection: Boolean
+        var usedWholeFallback = false
 
         if (selected.isNotEmpty()) {
             captured = selected
             hadSelection = true
-        } else if (!isCut) {
+        } else if (!isCut || allowWholeFallback) {
             val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString().orEmpty()
             captured = if (extracted.isNotEmpty()) {
                 extracted
@@ -3531,13 +3528,12 @@ class PureInputMethodService : InputMethodService() {
                 ic.getTextBeforeCursor(500, 0)?.toString().orEmpty()
             }
             hadSelection = false
+            usedWholeFallback = isCut && allowWholeFallback
         } else {
-            flashStatus("请先选中要安全剪切的文字", currentTheme.statusWarnText)
             return
         }
 
         if (captured.isEmpty()) {
-            flashStatus("当前没有可复制的文字", currentTheme.statusWarnText)
             return
         }
 
@@ -3547,8 +3543,19 @@ class PureInputMethodService : InputMethodService() {
             source = if (isCut) "安全剪切" else "安全复制",
             writeDecoyToSystem = true
         )
-        if (isCut && hadSelection) {
-            ic.commitText("", 1)
+        if (isCut) {
+            if (hadSelection) {
+                ic.commitText("", 1)
+            } else if (usedWholeFallback) {
+                val et = ic.getExtractedText(ExtractedTextRequest(), 0)
+                if (et?.text != null) {
+                    ic.setSelection(0, et.text.length)
+                    ic.commitText("", 1)
+                } else {
+                    ic.performContextMenuAction(android.R.id.selectAll)
+                    ic.commitText("", 1)
+                }
+            }
         }
         if (activePanel == BodyPanel.CLIPBOARD) {
             renderClipboardVaultList()
@@ -4108,9 +4115,7 @@ class PureInputMethodService : InputMethodService() {
         if (!::rootContainer.isInitialized) return
 
         rootContainer.setBackgroundColor(Color.parseColor(theme.rootBg))
-        if (::topStripFrame.isInitialized) {
-            topStripFrame.setBackgroundColor(Color.parseColor(theme.rootBg))
-        }
+        topCandidateSlot.setBackgroundColor(Color.parseColor(theme.rootBg))
         topBarFrame.setBackgroundColor(Color.parseColor(theme.rootBg))
         candidateRowWrapper.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
         transientStatusRow.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
@@ -4282,7 +4287,7 @@ class PureInputMethodService : InputMethodService() {
                 b.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
             }
             updateCursorSelectBtnStyle()
-            updateSelectAllOrCutBtnStyle()
+            updateSelectAllCutBtnStyle()
             cursorDelBtn.setTextColor(Color.parseColor(theme.funcKeyText))
             cursorDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 6)
             cursorBackBtn.setTextColor(Color.parseColor(theme.accentText))
@@ -4679,7 +4684,6 @@ class PureInputMethodService : InputMethodService() {
             }
             setOnClickListener {
                 if (voiceRecorder.isActive()) {
-                    if (SystemClock.uptimeMillis() - voiceStartUptimeMs < 750L) return@setOnClickListener
                     finishVoiceAndTranscribe()
                 } else {
                     pendingVoiceForTranslate = false
@@ -4776,29 +4780,14 @@ class PureInputMethodService : InputMethodService() {
             voiceRecorder.isActive() -> {
                 voiceMainActionBtn.text = "⏹ 说完了 · 点此识别上屏"
                 voiceMainActionBtn.background = keyBg("#DC2626", "#B91C1C", 28)
-                if (::transVoiceBtn.isInitialized) {
-                    transVoiceBtn.text = "⏹ 停止并译"
-                    transVoiceBtn.setTextColor(Color.WHITE)
-                    transVoiceBtn.background = keyBg("#DC2626", "#B91C1C", 7)
-                }
             }
             isTranscribing -> {
                 voiceMainActionBtn.text = "⏳ 离线分段识别中..."
                 voiceMainActionBtn.background = keyBg(t.accentBg, t.accentPressedBg, 28)
-                if (::transVoiceBtn.isInitialized) {
-                    transVoiceBtn.text = "⏳ 识别中"
-                    transVoiceBtn.setTextColor(Color.parseColor(t.accentText))
-                    transVoiceBtn.background = keyBg(t.accentBg, t.accentPressedBg, 7)
-                }
             }
             else -> {
                 voiceMainActionBtn.text = "🎙 点此开始说话"
                 voiceMainActionBtn.background = keyBg(t.accentBg, t.accentPressedBg, 28)
-                if (::transVoiceBtn.isInitialized) {
-                    transVoiceBtn.text = "🎙 语音译"
-                    transVoiceBtn.setTextColor(Color.parseColor(t.funcKeyText))
-                    transVoiceBtn.background = keyBg(t.funcKeyBg, t.funcKeyPressedBg, 7)
-                }
             }
         }
     }
@@ -4904,7 +4893,7 @@ class PureInputMethodService : InputMethodService() {
                 }
                 updateEmojiSearchResultsAsync()
             } else {
-                currentInputConnection?.deleteSurroundingText(1, 0)
+                exitEmojiSearchMode(showIdle = true)
             }
             return
         }
@@ -4971,12 +4960,19 @@ class PureInputMethodService : InputMethodService() {
                     stopDeleteRepeat()
                     isDeleteHeld = true
                     deleteRepeatCount = 0
-                    if (activePanel == BodyPanel.CURSOR_EDIT) {
-                        resetSelectAllCutState()
-                        clearCursorSelectionMode()
-                    }
                     performDeleteTick(repeatCount = 0, refreshPredictAfter = false)
-                    if (activePanel == BodyPanel.CURSOR_EDIT) refreshCursorPreview()
+                    if (activePanel == BodyPanel.CURSOR_EDIT) {
+                        if (isSelectAllCutReady) {
+                            isSelectAllCutReady = false
+                            updateSelectAllCutBtnStyle()
+                        }
+                        if (isCursorSelectMode) {
+                            isCursorSelectMode = false
+                            CursorController.resetAnchor()
+                            updateCursorSelectBtnStyle()
+                        }
+                        refreshCursorPreview()
+                    }
                     uiHandler.postDelayed(deleteRepeatRunnable, 320L)
                     true
                 }
@@ -5004,8 +5000,6 @@ class PureInputMethodService : InputMethodService() {
         }
         if (isTranscribing) return
         if (voiceRecorder.isActive()) {
-            // 防误触防抖：刚按下开始说话的 750ms 内不会误判为结束录音
-            if (SystemClock.uptimeMillis() - voiceStartUptimeMs < 750L) return
             finishVoiceAndTranscribe()
         } else {
             startVoiceCapture(openVoiceOverlay = (activePanel == BodyPanel.VOICE_PANEL))
@@ -5050,8 +5044,6 @@ class PureInputMethodService : InputMethodService() {
                             voicePanelStatusText.text = String.format("%s %.1fs / 最长90秒", icon, sec)
                             voicePanelStatusText.setTextColor(Color.parseColor(color))
                             updateVoiceVolumeBar(level)
-                        } else if (activePanel == BodyPanel.TRANSLATE && pendingVoiceForTranslate) {
-                            transResultPreview.text = String.format("🎙 正在聆听 %.1fs... 说完后点下方红色「停止并译」", sec)
                         }
                     }
                 }
@@ -5076,7 +5068,6 @@ class PureInputMethodService : InputMethodService() {
         )
 
         if (started) {
-            voiceStartUptimeMs = SystemClock.uptimeMillis()
             if (openVoiceOverlay && activePanel != BodyPanel.VOICE_PANEL) {
                 showBodyPanel(BodyPanel.VOICE_PANEL)
             }
@@ -5168,11 +5159,11 @@ class PureInputMethodService : InputMethodService() {
                 isTranscribing = false
                 val forTranslate = pendingVoiceForTranslate
                 pendingVoiceForTranslate = false
+                hideTransientStatus()
                 updateVoicePanelControls()
                 updateToolbarIconTints()
                 if (recRes.isSuccess) {
                     val rawText = recRes.getOrNull().orEmpty()
-                    hideTransientStatus()
                     if (rawText.isNotEmpty() && !isSensitiveLocked) {
                         if (forTranslate && activePanel == BodyPanel.TRANSLATE) {
                             transSourceText = rawText
@@ -5183,7 +5174,7 @@ class PureInputMethodService : InputMethodService() {
                             currentInputConnection?.commitText(outText, 1)
                             lastCommittedWord = rawText.takeLast(minOf(4, rawText.length))
                             if (activePanel == BodyPanel.VOICE_PANEL) {
-                                voicePanelStatusText.text = "已上屏，可继续点下面说话"
+                                voicePanelStatusText.text = "✓ 已上屏（${outText.length}字），可直接继续点下面说下一句"
                                 voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusNormalText))
                             } else {
                                 refreshPredictionsAsync(lastCommittedWord)
@@ -5197,7 +5188,6 @@ class PureInputMethodService : InputMethodService() {
                     }
                 } else {
                     val err = recRes.exceptionOrNull()?.message ?: "识别失败"
-                    flashStatus(err, currentTheme.statusDangerText)
                     if (activePanel == BodyPanel.VOICE_PANEL) {
                         voicePanelStatusText.text = err
                         voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
@@ -5385,7 +5375,7 @@ class PureInputMethodService : InputMethodService() {
         showingPinyinMode = false
         activePinyinCandidates = emptyList()
         activePredictionWords = emptyList()
-        candidateRowWrapper.visibility = View.INVISIBLE
+        candidateRowWrapper.visibility = View.GONE
         candDismissBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
@@ -5516,6 +5506,7 @@ class PureInputMethodService : InputMethodService() {
         if (isEmojiSearchMode) {
             if (activeEmojiSearchResults.isNotEmpty()) {
                 commitEmojiAndRecord(activeEmojiSearchResults[0].emoji)
+                clearEmojiSearchTextKeepResults()
             }
             return
         }
@@ -5572,7 +5563,7 @@ class PureInputMethodService : InputMethodService() {
         statusStopVoiceBtn.visibility = View.GONE
         if (isEmojiSearchMode) {
             iconToolbar.visibility = View.GONE
-            candidateRowWrapper.visibility = View.INVISIBLE
+            candidateRowWrapper.visibility = View.GONE
             emojiSearchHeaderRow.visibility = View.VISIBLE
             emojiSearchResultBar.visibility = View.VISIBLE
         } else {
@@ -5580,7 +5571,7 @@ class PureInputMethodService : InputMethodService() {
             emojiSearchResultBar.visibility = View.GONE
             iconToolbar.visibility = View.VISIBLE
             val hasCandidates = composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()
-            candidateRowWrapper.visibility = if (hasCandidates) View.VISIBLE else View.INVISIBLE
+            candidateRowWrapper.visibility = if (hasCandidates) View.VISIBLE else View.GONE
         }
         updateToolbarIconTints()
     }

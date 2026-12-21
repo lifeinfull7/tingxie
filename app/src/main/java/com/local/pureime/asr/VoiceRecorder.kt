@@ -15,7 +15,7 @@ class VoiceRecorder {
         private const val MAX_SAMPLES = SAMPLE_RATE * MAX_SECONDS
         private const val SPEECH_RMS_THRESHOLD = 0.008f
         private const val TRIM_RMS_THRESHOLD = 0.004f
-        private const val AUTO_STOP_SILENCE_MS = 4500L
+        private const val AUTO_STOP_SILENCE_MS = 3500L
         private const val MIN_SPEECH_MS_BEFORE_AUTO_STOP = 900L
     }
 
