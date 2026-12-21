@@ -17,27 +17,43 @@ data class CursorSnapshot(
 )
 
 /**
- * 精准光标控制器：
- * 1. 光标左右上下移动（支持选字模式扩展选区，完整兼容中文、英文与多字节 Emoji）
- * 2. 按词移动光标（基于 Locale.CHINA BreakIterator 识别中英文词边界）
- * 3. 一键移动到文本首尾（文首 / 文尾）
- * 4. 精确定位插入位置（读取实时上下文窗口 前文▎后文 + 滑轨逐字精调）
+ * 精准光标控制器 (v1.0.15)：
+ * - 独立维护 selectionAnchor 与 selectionFocus，彻底修复 Android 标准化选区后向左扩选卡死 1 字的 Bug
+ * - 垂直方向与无 ExtractedText 的 App（如浏览器/WebView）统一用显式 KEYCODE_SHIFT_LEFT 包裹方向键，
+ *   点「选择」后移动任意方向光标即可稳定自动选字
  */
 object CursorController {
 
     private var selectionAnchor: Int = -1
+    private var selectionFocus: Int = -1
 
     fun resetAnchor() {
         selectionAnchor = -1
+        selectionFocus = -1
     }
 
-    fun captureAnchor(ic: InputConnection?) {
+    fun beginSelection(ic: InputConnection?) {
         val et = extractText(ic)
-        if (et != null && et.selectionStart >= 0) {
-            selectionAnchor = et.selectionStart
+        if (et != null && et.text != null) {
+            val len = et.text.length
+            val start = et.selectionStart.coerceIn(0, len)
+            val end = et.selectionEnd.coerceIn(0, len)
+            selectionAnchor = start
+            selectionFocus = end
         } else {
             selectionAnchor = -1
+            selectionFocus = -1
         }
+    }
+
+    fun collapseSelection(ic: InputConnection?) {
+        val et = extractText(ic)
+        if (et != null && et.text != null) {
+            val len = et.text.length
+            val target = if (selectionFocus in 0..len) selectionFocus else et.selectionEnd.coerceIn(0, len)
+            ic?.setSelection(target, target)
+        }
+        resetAnchor()
     }
 
     private fun extractText(ic: InputConnection?): ExtractedText? {
@@ -58,7 +74,7 @@ object CursorController {
             val start = et.selectionStart.coerceIn(0, len)
             val end = et.selectionEnd.coerceIn(0, len)
             val selLen = kotlin.math.abs(end - start)
-            val focus = end
+            val focus = if (selectionFocus in 0..len && selLen > 0) selectionFocus else end
             val beforeStart = maxOf(0, focus - 12)
             val afterEnd = minOf(len, focus + 12)
             val before = full.substring(beforeStart, focus).replace('\n', '↵')
@@ -66,11 +82,33 @@ object CursorController {
             return CursorSnapshot(before, after, focus, len, selLen)
         }
 
-        // 部分自定义输入框不支持 ExtractedText 时，退回 getTextBefore/AfterCursor 保证照常预览
         val before = ic.getTextBeforeCursor(12, 0)?.toString().orEmpty().replace('\n', '↵')
         val after = ic.getTextAfterCursor(12, 0)?.toString().orEmpty().replace('\n', '↵')
         val sel = ic.getSelectedText(0)?.length ?: 0
         return CursorSnapshot(before, after, -1, -1, sel)
+    }
+
+    private fun resolveFocus(et: ExtractedText, len: Int, selectMode: Boolean): Int {
+        val start = et.selectionStart.coerceIn(0, len)
+        val end = et.selectionEnd.coerceIn(0, len)
+        if (!selectMode) return end
+        if (selectionAnchor < 0 || selectionAnchor > len) {
+            selectionAnchor = start
+            selectionFocus = end
+            return end
+        }
+        if (selectionFocus in 0..len) {
+            // 如果当前外部选区与我们追踪的焦点区间一致，优先沿用内部 focus（防止 start<end 标准化导致向左卡住）
+            val minExp = minOf(selectionAnchor, selectionFocus)
+            val maxExp = maxOf(selectionAnchor, selectionFocus)
+            val minCur = minOf(start, end)
+            val maxCur = maxOf(start, end)
+            if (minExp == minCur && maxExp == maxCur) {
+                return selectionFocus
+            }
+        }
+        selectionFocus = if (start == selectionAnchor) end else start
+        return selectionFocus
     }
 
     fun moveHorizontal(ic: InputConnection?, deltaChars: Int, selectMode: Boolean) {
@@ -79,7 +117,7 @@ object CursorController {
         if (et != null && et.text != null && et.selectionStart >= 0 && et.selectionEnd >= 0) {
             val text = et.text.toString()
             val len = text.length
-            val curFocus = et.selectionEnd.coerceIn(0, len)
+            val curFocus = resolveFocus(et, len, selectMode)
             val target = stepCodePoints(text, curFocus, deltaChars)
             applySelection(ic, et, target, selectMode)
             return
@@ -87,35 +125,43 @@ object CursorController {
 
         val keyCode = if (deltaChars < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
         val steps = kotlin.math.abs(deltaChars)
-        val meta = if (selectMode) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
-        for (i in 0 until steps) {
-            dispatchKey(ic, keyCode, meta)
-        }
+        dispatchDirectionalWithOptionalShift(ic, keyCode, steps, selectMode, extraMeta = 0)
     }
 
     fun moveVertical(ic: InputConnection?, down: Boolean, selectMode: Boolean) {
         if (ic == null) return
         val keyCode = if (down) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
-        val meta = if (selectMode) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
-        dispatchKey(ic, keyCode, meta)
+        dispatchDirectionalWithOptionalShift(ic, keyCode, 1, selectMode, extraMeta = 0)
+
+        // 垂直移动后同步最新焦点位置，保证接着按左右键仍顺滑扩选
+        if (selectMode) {
+            val et = extractText(ic)
+            if (et != null && et.text != null) {
+                val len = et.text.length
+                val start = et.selectionStart.coerceIn(0, len)
+                val end = et.selectionEnd.coerceIn(0, len)
+                if (selectionAnchor < 0 || selectionAnchor > len) {
+                    selectionAnchor = start
+                    selectionFocus = end
+                } else {
+                    selectionFocus = if (start == selectionAnchor) end else start
+                }
+            }
+        }
     }
 
-    /**
-     * 按词移动光标：支持中文分词边界、英文单词、数字串与标点跳过。
-     */
     fun moveByWord(ic: InputConnection?, forward: Boolean, selectMode: Boolean) {
         if (ic == null) return
         val et = extractText(ic)
         if (et != null && et.text != null && et.selectionStart >= 0 && et.selectionEnd >= 0) {
             val text = et.text.toString()
             val len = text.length
-            val curFocus = et.selectionEnd.coerceIn(0, len)
+            val curFocus = resolveFocus(et, len, selectMode)
             val target = computeWordTarget(text, curFocus, forward)
             applySelection(ic, et, target, selectMode)
             return
         }
 
-        // 兜底：当宿主 App 不返回 ExtractedText 时，用局部文本计算词步数或发送 Ctrl+方向键
         val sample = if (forward) {
             ic.getTextAfterCursor(40, 0)?.toString().orEmpty()
         } else {
@@ -130,39 +176,34 @@ object CursorController {
                 countCodePoints(sample, t, sample.length).coerceAtLeast(1)
             }
             val keyCode = if (forward) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-            val meta = if (selectMode) KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else 0
-            for (i in 0 until steps) {
-                dispatchKey(ic, keyCode, meta)
-            }
+            dispatchDirectionalWithOptionalShift(ic, keyCode, steps, selectMode, extraMeta = 0)
             return
         }
 
         val keyCode = if (forward) KeyEvent.KEYCODE_DPAD_RIGHT else KeyEvent.KEYCODE_DPAD_LEFT
-        val baseMeta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
-        val meta = if (selectMode) baseMeta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else baseMeta
-        dispatchKey(ic, keyCode, meta)
+        dispatchDirectionalWithOptionalShift(
+            ic, keyCode, 1, selectMode, extraMeta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        )
     }
 
-    /**
-     * 移动到整个文本框首部或尾部。
-     */
     fun moveToEdge(ic: InputConnection?, toEnd: Boolean, selectMode: Boolean) {
         if (ic == null) return
         val et = extractText(ic)
         if (et != null && et.text != null) {
-            val target = if (toEnd) et.text.length else 0
+            val len = et.text.length
+            if (selectMode && (selectionAnchor < 0 || selectionAnchor > len)) {
+                selectionAnchor = et.selectionStart.coerceIn(0, len)
+            }
+            val target = if (toEnd) len else 0
             applySelection(ic, et, target, selectMode)
             return
         }
         val keyCode = if (toEnd) KeyEvent.KEYCODE_MOVE_END else KeyEvent.KEYCODE_MOVE_HOME
-        val baseMeta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
-        val meta = if (selectMode) baseMeta or KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON else baseMeta
-        dispatchKey(ic, keyCode, meta)
+        dispatchDirectionalWithOptionalShift(
+            ic, keyCode, 1, selectMode, extraMeta = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
+        )
     }
 
-    /**
-     * 精确定位到文本绝对索引（供滑轨或精调使用）。
-     */
     fun setExactPosition(ic: InputConnection?, targetIndex: Int, selectMode: Boolean) {
         if (ic == null) return
         val et = extractText(ic) ?: return
@@ -178,9 +219,11 @@ object CursorController {
             if (selectionAnchor < 0 || selectionAnchor > len) {
                 selectionAnchor = et.selectionStart.coerceIn(0, len)
             }
+            selectionFocus = safeTarget
             ic.setSelection(selectionAnchor, safeTarget)
         } else {
             selectionAnchor = safeTarget
+            selectionFocus = safeTarget
             ic.setSelection(safeTarget, safeTarget)
         }
     }
@@ -196,7 +239,6 @@ object CursorController {
             if (safePos >= len) return len
             var next = it.following(safePos)
             if (next == BreakIterator.DONE) return len
-            // 如果跨过的是一段纯空白，继续跳到下一个实际词的末尾
             while (next < len && text.substring(safePos, next).isBlank()) {
                 val further = it.following(next)
                 if (further == BreakIterator.DONE) break
@@ -207,7 +249,6 @@ object CursorController {
             if (safePos <= 0) return 0
             var prev = it.preceding(safePos)
             if (prev == BreakIterator.DONE) return 0
-            // 如果跨过的是一段纯空白，继续跳到前一个实际词的开头
             while (prev > 0 && text.substring(prev, safePos).isBlank()) {
                 val earlier = it.preceding(prev)
                 if (earlier == BreakIterator.DONE) break
@@ -243,9 +284,27 @@ object CursorController {
         }
     }
 
-    private fun dispatchKey(ic: InputConnection, keyCode: Int, metaState: Int) {
+    private fun dispatchDirectionalWithOptionalShift(
+        ic: InputConnection,
+        keyCode: Int,
+        steps: Int,
+        selectMode: Boolean,
+        extraMeta: Int
+    ) {
         val now = SystemClock.uptimeMillis()
-        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState))
-        ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, metaState))
+        val shiftMeta = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON
+        if (selectMode) {
+            ic.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SHIFT_LEFT, 0, shiftMeta))
+        }
+        val meta = if (selectMode) (extraMeta or shiftMeta) else extraMeta
+        for (i in 0 until steps) {
+            val t = SystemClock.uptimeMillis()
+            ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_DOWN, keyCode, 0, meta))
+            ic.sendKeyEvent(KeyEvent(t, t, KeyEvent.ACTION_UP, keyCode, 0, meta))
+        }
+        if (selectMode) {
+            val t2 = SystemClock.uptimeMillis()
+            ic.sendKeyEvent(KeyEvent(t2, t2, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_SHIFT_LEFT, 0, 0))
+        }
     }
 }
