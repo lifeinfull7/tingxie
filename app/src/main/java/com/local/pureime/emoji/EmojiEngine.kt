@@ -103,37 +103,107 @@ class EmojiEngine(private val context: Context) {
         return allEmojis.size
     }
 
+    fun getAll(): List<EmojiEntry> {
+        ensureLoaded()
+        return allEmojis
+    }
+
     fun getCategory(cat: Int): List<EmojiEntry> {
         ensureLoaded()
         return byCategory[cat].orEmpty()
     }
 
     /**
-     * 支持中文词（笑/猫/中国/问号/火箭）、全拼（xiao/kaixin/huojian）、简拼（kx/zg/hj）、
-     * 英文（smile/heart/flag/cat）和数字（1/2/10）毫秒级离线搜索。
+     * 支持中文词（心/红心/笑/猫/中国/问号/火箭）、全拼（xin/hongxin/xiao）、简拼（hx/kx/zg）、
+     * 英文（heart/smile/flag）和数字（1/2/10）毫秒级离线搜索。
+     * extraChineseQueries 由 PinyinEngine 自动提供（例如输入 xin 时同时带入 ["心", "新", "信"]），
+     * 精确词匹配权重远高于前缀模糊匹配，确保输入 心/xin 时红心 ❤️ 排在首位。
      */
-    fun search(rawQuery: String, limit: Int = 58): List<EmojiEntry> {
+    fun search(
+        rawQuery: String,
+        extraChineseQueries: List<String> = emptyList(),
+        limit: Int = 58
+    ): List<EmojiEntry> {
         val q = rawQuery.trim().lowercase()
         if (q.isEmpty()) return emptyList()
         if (!ensureLoaded()) return emptyList()
 
+        val cleanChinese = extraChineseQueries
+            .map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() && it != q }
+            .distinct()
+
+        val isHeartQuery = q == "心" || q == "红心" || q == "爱心" || q == "xin" || q == "hongxin" ||
+            q == "aixin" || q == "heart" || cleanChinese.firstOrNull() == "心" || cleanChinese.firstOrNull() == "红心"
+
         val scored = ArrayList<Pair<Int, EmojiEntry>>()
         for (entry in allEmojis) {
-            var score = 0
-            when {
-                entry.emoji == q -> score = 1000
-                entry.nameZh.equals(q, ignoreCase = true) -> score = 900
-                entry.nameZh.lowercase().contains(q) -> score = 700
-                entry.keywordsLower.contains(q) -> score = 500
-                entry.pinyin.isNotEmpty() && matchesTokenPrefix(entry.pinyin, q) -> score = 450
-                entry.initials.isNotEmpty() && matchesTokenPrefix(entry.initials, q) -> score = 380
-                entry.pinyin.contains(q) -> score = 250
+            var score = scoreDirectQuery(entry, q)
+
+            // 同步匹配拼音解码出的高频中文词（首候选权重最高，如 xin -> 心）
+            for ((idx, zh) in cleanChinese.withIndex()) {
+                val zhScore = scoreChineseTerm(entry, zh, isPrimary = (idx == 0))
+                if (zhScore > score) score = zhScore
             }
+
+            // 经典红心 ❤️ / 心形家族在搜 心/红心/xin/heart 时确保置顶不被冷门前缀词挤出
+            if (isHeartQuery && score > 0) {
+                if (entry.emoji == "❤️" || entry.emoji == "❤") {
+                    score += 220
+                } else if (entry.nameZh.contains("心") && entry.category == 0) {
+                    score += 60
+                }
+            }
+
             if (score > 0) {
                 scored.add(score to entry)
             }
         }
         return scored.sortedByDescending { it.first }.take(limit).map { it.second }
+    }
+
+    private fun scoreDirectQuery(entry: EmojiEntry, q: String): Int {
+        val nameLower = entry.nameZh.lowercase()
+        return when {
+            entry.emoji == q -> 1200
+            nameLower == q -> 1050
+            matchesExactToken(entry.keywordsLower, q) -> 960
+            nameLower.contains(q) -> 880
+            entry.pinyin.isNotEmpty() && matchesExactToken(entry.pinyin, q) -> 760
+            entry.keywordsLower.contains(q) -> 620
+            entry.pinyin.isNotEmpty() && matchesTokenPrefix(entry.pinyin, q) -> 420
+            entry.initials.isNotEmpty() && matchesExactToken(entry.initials, q) -> 390
+            entry.initials.isNotEmpty() && matchesTokenPrefix(entry.initials, q) -> 320
+            entry.pinyin.contains(q) -> 200
+            else -> 0
+        }
+    }
+
+    private fun scoreChineseTerm(entry: EmojiEntry, zh: String, isPrimary: Boolean): Int {
+        val nameLower = entry.nameZh.lowercase()
+        val bonus = if (isPrimary) 0 else -180
+        val base = when {
+            nameLower == zh -> 1020
+            matchesExactToken(entry.keywordsLower, zh) -> 940
+            nameLower.contains(zh) -> 860
+            entry.keywordsLower.contains(zh) -> 600
+            else -> 0
+        }
+        return if (base > 0) maxOf(100, base + bonus) else 0
+    }
+
+    private fun matchesExactToken(spaceSeparated: String, q: String): Boolean {
+        var start = 0
+        val len = spaceSeparated.length
+        while (start < len) {
+            var end = spaceSeparated.indexOf(' ', start)
+            if (end < 0) end = len
+            if (end - start == q.length && spaceSeparated.regionMatches(start, q, 0, q.length)) {
+                return true
+            }
+            start = end + 1
+        }
+        return false
     }
 
     private fun matchesTokenPrefix(spaceSeparated: String, q: String): Boolean {

@@ -34,8 +34,26 @@ CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 # ============================================================
 # A. Pinyin Helper (reuses rime-ice 8105.dict.yaml)
 # ============================================================
+BUILTIN_CORE_CHAR_PY = {
+    "心": "xin", "红": "hong", "爱": "ai", "笑": "xiao", "哭": "ku", "赞": "zan",
+    "火": "huo", "水": "shui", "星": "xing", "花": "hua", "猫": "mao", "狗": "gou",
+    "中": "zhong", "国": "guo", "旗": "qi", "手": "shou", "眼": "yan", "嘴": "zui",
+    "脸": "lian", "气": "qi", "怒": "nu", "喜": "xi", "欢": "huan", "开": "kai",
+    "伤": "shang", "碎": "sui", "双": "shuang", "粉": "fen", "蓝": "lan", "绿": "lv",
+    "黄": "huang", "紫": "zi", "黑": "hei", "白": "bai", "橙": "cheng", "灰": "hui",
+    "棕": "zong", "箭": "jian", "跳": "tiao", "闪": "shan", "亮": "liang", "问": "wen",
+    "号": "hao", "对": "dui", "勾": "gou", "叉": "cha", "空": "kong", "指": "zhi",
+    "有": "you", "热": "re", "冷": "leng", "睡": "shui", "觉": "jiao", "吃": "chi",
+    "饭": "fan", "茶": "cha", "酒": "jiu", "车": "che", "飞": "fei", "机": "ji",
+    "太": "tai", "阳": "yang", "月": "yue", "雨": "yu", "雪": "xue", "雷": "lei",
+    "电": "dian", "钱": "qian", "礼": "li", "物": "wu", "书": "shu", "音": "yin",
+    "乐": "le", "球": "qiu", "鬼": "gui", "酷": "ku", "帅": "shuai", "美": "mei",
+    "好": "hao", "棒": "bang", "牛": "niu", "强": "qiang", "加": "jia", "油": "you",
+    "亲": "qin", "吻": "wen", "抱": "bao", "谢": "xie", "拜": "bai", "托": "tuo",
+}
+
 def load_char_pinyin_map():
-    char_best = {}
+    char_best = {k: (10, v) for k, v in BUILTIN_CORE_CHAR_PY.items()}
     candidates = [
         os.path.join(RIME_ICE_DIR, "cn_dicts", "8105.dict.yaml"),
         os.path.join(RIME_ICE_DIR, "cn_dicts", "41448.dict.yaml"),
@@ -89,6 +107,10 @@ def chinese_to_pinyin_and_initials(text, char_py):
         if p_seg:
             full_parts.append("".join(p_seg))
             init_parts.append("".join(i_seg))
+            # 为 2~4 字关键词额外索引单字拼音（如 红心 -> hongxin hong xin），确保单字拼音精准命中
+            if 2 <= len(p_seg) <= 4:
+                for single_py in p_seg:
+                    full_parts.append(single_py)
     return " ".join(dict.fromkeys(full_parts)), " ".join(dict.fromkeys(init_parts))
 
 
@@ -200,9 +222,30 @@ EMOJI_ZH_ALIAS = {
     "🤝": "握手 合作 成交 朋友",
     "🙏": "拜托 谢谢 祈祷 感恩 求求",
     "💪": "加油 肌肉 力量 强",
-    "❤️": "爱心 红心 爱 喜欢 么么哒",
-    "💔": "心碎 伤心 分手",
-    "💕": "双心 爱心 恋爱 喜欢",
+    "❤️": "红心 心 爱心 爱 喜欢 红爱心 么么哒",
+    "🩷": "粉心 心 爱心 粉红心",
+    "🧡": "橙心 心 爱心 橘心",
+    "💛": "黄心 心 爱心",
+    "💚": "绿心 心 爱心",
+    "💙": "蓝心 心 爱心",
+    "🩵": "浅蓝心 心 爱心",
+    "💜": "紫心 心 爱心",
+    "🖤": "黑心 心 爱心",
+    "🩶": "灰心 心 爱心",
+    "🤍": "白心 心 爱心",
+    "🤎": "棕心 心 爱心",
+    "💔": "心碎 碎心 心 伤心 分手",
+    "❤️‍🔥": "火热的心 红心 心 爱心 热情",
+    "❤️‍🩹": "愈合的心 红心 心 治愈",
+    "❣️": "心形感叹号 红心 心 爱心",
+    "💕": "双心 两颗心 心 爱心 恋爱 喜欢",
+    "💞": "旋转的心 舞动的心 心 爱心",
+    "💓": "心跳 跳动的心 心 爱心",
+    "💗": "成长的心 搏动的心 心 爱心",
+    "💖": "闪亮的心 闪心 心 爱心",
+    "💘": "丘比特箭 爱神之箭 心 爱心",
+    "💝": "礼盒心 丝带心 心 爱心",
+    "💟": "心形装饰 心 爱心",
     "🔥": "火 热门 厉害 牛 爆",
     "✨": "闪亮 星星 漂亮",
     "🎉": "庆祝 恭喜 派对 礼花",
