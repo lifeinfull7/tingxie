@@ -7,19 +7,11 @@ import com.local.pureime.data.OfflineAssetExtractor
 enum class TransLang(val code: String, val label: String, val dbCode: String) {
     ZH_CN("zh-CN", "简中", "zh"),
     ZH_TW("zh-TW", "繁中", "zh"),
-    EN("en", "英语", "en"),
-    JA("ja", "日语", "ja"),
-    KO("ko", "韩语", "ko"),
-    VI("vi", "越南语", "vi");
+    EN("en", "英语", "en");
 
     companion object {
         fun byCode(code: String?): TransLang {
             return values().firstOrNull { it.code == code } ?: ZH_CN
-        }
-
-        fun next(current: TransLang): TransLang {
-            val all = values()
-            return all[(current.ordinal + 1) % all.size]
         }
     }
 }
@@ -150,7 +142,7 @@ class OfflineTranslator(private val context: Context) {
             return convertSimplifiedTraditional(raw, toTraditional = false)
         }
 
-        // 2. 其他 6 语种互译：繁体先转简体再翻译，目标为繁体则译后再转繁体
+        // 2. 中英互译：繁体先转简体再翻译，目标为繁体则译后再转繁体
         val normalizedSrc = if (srcLang == TransLang.ZH_TW) {
             convertSimplifiedTraditional(raw, toTraditional = false)
         } else {
@@ -204,11 +196,11 @@ class OfflineTranslator(private val context: Context) {
         val exact = lookupExactPhrase(database, sl, dl, clause)
         if (exact != null) return exact
 
-        // 英文/越南语按词切分（3词 -> 2词 -> 1词 最长匹配）
-        if (sl == "en" || sl == "vi") {
+        // 英语按词切分（最长匹配）
+        if (sl == "en") {
             return translateSpaceDelimited(database, clause, sl, dl)
         }
-        // 中文/日语/韩语按字符最长匹配切分（8字 -> 1字）
+        // 中文按字符最长匹配切分（8字 -> 1字）
         return translateCjkLike(database, clause, sl, dl)
     }
 
@@ -280,7 +272,7 @@ class OfflineTranslator(private val context: Context) {
     }
 
     private fun lookupExactPhrase(database: SQLiteDatabase, sl: String, dl: String, text: String): String? {
-        val key = if (sl == "en" || sl == "vi") text.trim().lowercase() else text.trim()
+        val key = if (sl == "en") text.trim().lowercase() else text.trim()
         if (key.isEmpty()) return null
         database.rawQuery(
             "SELECT dst FROM phrases WHERE src_lang = ? AND dst_lang = ? AND src = ? ORDER BY priority DESC LIMIT 1",
@@ -317,7 +309,7 @@ class OfflineTranslator(private val context: Context) {
 
     private fun joinTranslatedTokens(parts: List<String>, dl: String): String {
         if (parts.isEmpty()) return ""
-        return if (dl == "en" || dl == "vi" || dl == "ko") {
+        return if (dl == "en") {
             parts.joinToString(" ").replace(Regex("\\s+"), " ").trim()
         } else {
             parts.joinToString("")
@@ -329,7 +321,7 @@ class OfflineTranslator(private val context: Context) {
     }
 
     private fun mapPunctuation(ch: Char, dl: String): String {
-        val isCjkTarget = dl == "zh" || dl == "ja"
+        val isCjkTarget = dl == "zh"
         return when (ch) {
             '\n' -> "\n"
             '。', '.' -> if (isCjkTarget) "。" else ". "

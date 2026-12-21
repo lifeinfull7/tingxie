@@ -995,12 +995,12 @@ def write_translate_db():
     st_map, ts_map = load_opencc_tables()
     ecdict_pairs = fetch_ecdict_pairs(max_entries=55000)
 
-    langs = ["zh", "en", "ja", "ko", "vi"]
+    langs = ["zh", "en"]
     phrase_rows = []
     dict_best = {}  # (src_lang, dst_lang, src_norm) -> (dst, freq)
 
     def put_dict(sl, dl, src, dst, freq):
-        s_norm = src.strip().lower() if sl in ("en", "vi") else src.strip()
+        s_norm = src.strip().lower() if sl == "en" else src.strip()
         d_clean = dst.strip()
         if not s_norm or not d_clean:
             return
@@ -1017,7 +1017,7 @@ def write_translate_db():
                     continue
                 src_s = row[i].strip()
                 dst_s = row[j].strip()
-                src_key = src_s.lower() if sl in ("en", "vi") else src_s
+                src_key = src_s.lower() if sl == "en" else src_s
                 phrase_rows.append((sl, dl, src_key, dst_s, 100000))
                 if len(src_s) <= 12:
                     put_dict(sl, dl, src_s, dst_s, 90000)

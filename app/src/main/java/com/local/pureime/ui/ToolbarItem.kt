@@ -31,7 +31,7 @@ object ToolbarCatalog {
         ToolbarTool(ID_NUMPAD, "数字键盘", "切换九宫格数字键盘", R.drawable.ic_tb_keyboard),
         ToolbarTool(ID_EMOJI, "全量表情", "全表情分类与搜索", R.drawable.ic_tb_emoji),
         ToolbarTool(ID_CURSOR, "精准光标", "上下左右/按词/首尾/滑轨", R.drawable.ic_tb_cursor),
-        ToolbarTool(ID_TRANSLATE, "离线翻译", "简繁/英/日/韩/越互译", R.drawable.ic_tb_translate),
+        ToolbarTool(ID_TRANSLATE, "离线翻译", "简中=繁中 / 中文=英语", R.drawable.ic_tb_translate),
         ToolbarTool(ID_CLIPBOARD, "加密剪贴板", "真实加密历史与伪装护盾", R.drawable.ic_tb_clipboard),
         ToolbarTool(ID_MIC, "离线语音", "单击录音，长按大屏语音", R.drawable.ic_tb_mic),
         ToolbarTool(ID_VOICE_PANEL, "大屏语音", "弹出90秒长句波形面板", R.drawable.ic_tb_voice_panel),

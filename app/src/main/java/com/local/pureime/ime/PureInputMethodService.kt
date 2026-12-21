@@ -162,10 +162,10 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var tbHideBtn: ImageButton
 
     private lateinit var candidateRowWrapper: LinearLayout
-    private lateinit var candBackToToolbarBtn: ImageButton
     private lateinit var candidateScroll: HorizontalScrollView
     private lateinit var candidateContainer: LinearLayout
     private lateinit var candidateExpandBtn: Button
+    private lateinit var candDismissBtn: Button
     private val candidatePool = ArrayList<TextView>(CANDIDATE_POOL_SIZE)
     private var activePinyinCandidates: List<PinyinCandidate> = emptyList()
     private var activePredictionWords: List<String> = emptyList()
@@ -269,11 +269,16 @@ class PureInputMethodService : InputMethodService() {
     private var selectedEmojiCategory = EmojiEngine.CAT_RECENT
     private var isKaomojiSubMode = false
 
-    // 离线 6 语种翻译面板
+    // 离线双固定翻译面板（简中=繁中 | 中文=英语，点 = 即互译）
     private lateinit var translateOverlay: LinearLayout
-    private lateinit var transSrcBtn: Button
-    private lateinit var transSwapBtn: Button
-    private lateinit var transDstBtn: Button
+    private lateinit var transG1Box: LinearLayout
+    private lateinit var transG1LeftBtn: TextView
+    private lateinit var transG1EqBtn: TextView
+    private lateinit var transG1RightBtn: TextView
+    private lateinit var transG2Box: LinearLayout
+    private lateinit var transG2LeftBtn: TextView
+    private lateinit var transG2EqBtn: TextView
+    private lateinit var transG2RightBtn: TextView
     private lateinit var transReadBoxBtn: Button
     private lateinit var transCloseBtn: Button
     private lateinit var transSourcePreview: TextView
@@ -282,8 +287,11 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var transReplaceBtn: Button
     private lateinit var transInsertBtn: Button
     private lateinit var transSaveVaultBtn: Button
+    private var transActiveGroup: Int = 1 // 1 = 简中=繁中, 2 = 中文=英语
+    private var transG1Reversed: Boolean = false // false: 简中->繁中, true: 繁中->简中
+    private var transG2Reversed: Boolean = false // false: 中文->英语, true: 英语->中文
     private var transSrcLang: TransLang = TransLang.ZH_CN
-    private var transDstLang: TransLang = TransLang.EN
+    private var transDstLang: TransLang = TransLang.ZH_TW
     private var transSourceText: String = ""
     private var transResultText: String = ""
     private var transSourceCharLen: Int = 0
@@ -301,9 +309,8 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var clipListContainer: LinearLayout
     private var cachedVaultClips: List<VaultClipItem> = emptyList()
 
-    // 精准光标编辑面板（安全粘贴直出最近一条，不弹窗）
+    // 精准光标编辑面板（安全粘贴直出最近一条，真四向十字围绕长按滑控）
     private lateinit var cursorEditOverlay: LinearLayout
-    private lateinit var cursorPreviewText: TextView
     private lateinit var cursorSelectToggleBtn: Button
     private val cursorPrimaryBtns = ArrayList<Button>()
     private val cursorFuncBtns = ArrayList<Button>()
@@ -491,8 +498,7 @@ class PureInputMethodService : InputMethodService() {
         voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
         decoyClipboardGuard = settings.decoyClipboardGuard
         currentTheme = KeyboardTheme.byId(settings.themeId)
-        transSrcLang = TransLang.byCode(settings.transSrcLang)
-        transDstLang = TransLang.byCode(settings.transDstLang)
+        restoreTranslatePairState(settings.transSrcLang, settings.transDstLang)
         enabledToolbarIds = ToolbarCatalog.sanitize(settings.toolbarIds)
         isTraditionalInput = settings.traditionalInput
 
@@ -517,8 +523,7 @@ class PureInputMethodService : InputMethodService() {
         currentTheme = KeyboardTheme.byId(settings.themeId)
         voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
         decoyClipboardGuard = settings.decoyClipboardGuard
-        transSrcLang = TransLang.byCode(settings.transSrcLang)
-        transDstLang = TransLang.byCode(settings.transDstLang)
+        restoreTranslatePairState(settings.transSrcLang, settings.transDstLang)
         enabledToolbarIds = ToolbarCatalog.sanitize(settings.toolbarIds)
         isTraditionalInput = settings.traditionalInput
 
@@ -532,12 +537,15 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 单行固定高度顶部栏（工具栏 / 候选词条 / 谷歌式表情搜索框 / 瞬时录音提示合一）
+        // 1. 独立候选词条（位于工具栏上方：打拼音与打完字后的联想词均在此显示，绝不遮挡下方工具栏图标）
         buildIconToolbar()
         buildCandidateAndStatusBar()
+        rootContainer.addView(candidateRowWrapper)
+
+        // 2. 顶部工具栏（常驻可见不遮挡；仅谷歌式表情搜索或语音录音时瞬时切换）
         rootContainer.addView(topBarFrame)
 
-        // 1.5 谷歌风格表情搜索结果横条（仅点击表情🔍搜索时显示，平时 GONE 零占位）
+        // 2.5 谷歌风格表情搜索结果横条（仅点击表情🔍搜索时显示，平时 GONE 零占位）
         buildEmojiSearchResultBar()
         rootContainer.addView(emojiSearchResultBar)
 
@@ -1693,23 +1701,16 @@ class PureInputMethodService : InputMethodService() {
         // 层 1：工具栏（默认显示）
         topBarFrame.addView(iconToolbar)
 
-        // 层 2：候选词 / 40+ 联想 / 表情搜索条（需要时原位覆盖顶部工具栏，零高度变化）
+        // 独立候选词横条（放置在 topBarFrame 上方，打字与下文联想时完全不遮挡下方工具栏图标）
         candidateRowWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
             visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        // 显示下文联想时左侧保留返回工具栏按钮，确保随时一键切回工具栏
-        candBackToToolbarBtn = makeFixedToolbarIconBtn(R.drawable.ic_tb_menu, "返回工具栏", dp(36)) {
-            showIdleStatusView()
-        }.apply {
-            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(36)
+            ).apply { bottomMargin = dp(2) }
         }
 
         candidateContainer = LinearLayout(this).apply {
@@ -1727,7 +1728,10 @@ class PureInputMethodService : InputMethodService() {
 
         candidateExpandBtn = Button(this).apply {
             text = "∨"
-            textSize = 15f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
             isAllCaps = false
             setTextColor(Color.parseColor(currentTheme.funcKeyText))
             background = keyBg(currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 6)
@@ -1735,7 +1739,7 @@ class PureInputMethodService : InputMethodService() {
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(30)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(28)).apply {
                 setMargins(dp(2), 0, dp(4), 0)
             }
             setOnClickListener {
@@ -1747,10 +1751,30 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
-        candidateRowWrapper.addView(candBackToToolbarBtn)
+        candDismissBtn = Button(this).apply {
+            text = "✕"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            isAllCaps = false
+            setTextColor(Color.parseColor(currentTheme.idleHintText))
+            background = keyBg(currentTheme.candidateBarBg, currentTheme.funcKeyBg, 6)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
+                setMargins(dp(2), 0, dp(4), 0)
+            }
+            setOnClickListener {
+                showIdleStatusView()
+            }
+        }
+
         candidateRowWrapper.addView(candidateScroll)
         candidateRowWrapper.addView(candidateExpandBtn)
-        topBarFrame.addView(candidateRowWrapper)
+        candidateRowWrapper.addView(candDismissBtn)
 
         // 层 3：瞬时状态/录音进度浮层（平时隐藏，仅录音或操作反馈时短时浮现）
         transientStatusRow = LinearLayout(this).apply {
@@ -2099,7 +2123,7 @@ class PureInputMethodService : InputMethodService() {
         cursorEditOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(5), dp(3), dp(5), dp(3))
+            setPadding(dp(5), dp(4), dp(5), dp(4))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -2110,34 +2134,27 @@ class PureInputMethodService : InputMethodService() {
         cursorPrimaryBtns.clear()
         cursorFuncBtns.clear()
 
-        // 顶部精简插入点预览条（固定 dp 字号，不受系统大字体撑大）
-        cursorPreviewText = TextView(this).apply {
-            text = "[就绪]  ▎"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-            includeFontPadding = false
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.MIDDLE
-            gravity = Gravity.CENTER_VERTICAL
-            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
-            background = roundedBg(currentTheme.candidateBarBg, 5)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(21)
-            ).apply { bottomMargin = dp(3) }
+        fun makeGridSpacer(): View {
+            return View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(2))
+                }
+            }
         }
-        cursorEditOverlay.addView(cursorPreviewText)
 
-        // Row 1 (严格 5 等分对齐): 全选 | 选字:关 | 复制 | 剪贴 | 安全粘贴
+        // 已移除顶部实时插入点预览条界面，所有光标定位与编辑功能完整保留
+        // 4 行 × 5 列严格等宽等高布局：真四向十字方向键 (↑↓←→) 居中围绕等大的「长按滑控」
+
+        // Row 1: 全选 | 选字:关 | 复制 | 剪贴 | 安全粘贴
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.95f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val selAllBtn = makeCompactCursorBtn("全选", 11f, true) {
+        val selAllBtn = makeCompactCursorBtn("全选", 11.5f, true) {
             currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
             uiHandler.postDelayed({ refreshCursorPreview() }, 40L)
         }
-        cursorSelectToggleBtn = makeCompactCursorBtn("选字:关", 11f, true) {
+        cursorSelectToggleBtn = makeCompactCursorBtn("选字:关", 11.5f, true) {
             isCursorSelectMode = !isCursorSelectMode
             if (isCursorSelectMode) {
                 CursorController.captureAnchor(currentInputConnection)
@@ -2147,14 +2164,14 @@ class PureInputMethodService : InputMethodService() {
             updateCursorSelectBtnStyle()
             refreshCursorPreview()
         }
-        val safeCopyBtn = makeCompactCursorBtn("复制", 11f, true) {
+        val safeCopyBtn = makeCompactCursorBtn("复制", 11.5f, true) {
             performSafeCopyOrCut(isCut = false)
         }
-        val safeCutBtn = makeCompactCursorBtn("剪贴", 11f, true) {
+        val safeCutBtn = makeCompactCursorBtn("剪贴", 11.5f, true) {
             performSafeCopyOrCut(isCut = true)
             uiHandler.postDelayed({ refreshCursorPreview() }, 40L)
         }
-        val safePasteBtn = makeCompactCursorBtn("安全粘贴", 11f, true) {
+        val safePasteBtn = makeCompactCursorBtn("安全粘贴", 11.5f, true) {
             performSafePasteLatest()
         }
         cursorFuncBtns.addAll(listOf(selAllBtn, safeCopyBtn, safeCutBtn, safePasteBtn))
@@ -2165,98 +2182,82 @@ class PureInputMethodService : InputMethodService() {
         row1.addView(safePasteBtn)
         cursorEditOverlay.addView(row1)
 
-        // Row 2 (严格 5 等分对齐): 文首 | 词← | ↑ (正中) | 词→ | 文尾
+        // Row 2: 文首 | (空) | ↑ (正上方) | (空) | 文尾
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.05f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
             CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
             refreshCursorPreview()
         }
-        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, false, onClick = null)
-        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
-
-        val upBtn = makeCompactCursorBtn("↑", 15f, false, onClick = null)
+        val upBtn = makeCompactCursorBtn("↑", 16f, false, onClick = null)
         attachRepeatCursorTouch(upBtn, CursorAction.UP)
-
-        val wordRightBtn = makeCompactCursorBtn("词→", 12f, false, onClick = null)
-        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
-
         val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
             CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
             refreshCursorPreview()
         }
-
         cursorFuncBtns.addAll(listOf(homeBtn, endBtn))
-        cursorPrimaryBtns.addAll(listOf(wordLeftBtn, upBtn, wordRightBtn))
+        cursorPrimaryBtns.add(upBtn)
         row2.addView(homeBtn)
-        row2.addView(wordLeftBtn)
+        row2.addView(makeGridSpacer())
         row2.addView(upBtn)
-        row2.addView(wordRightBtn)
+        row2.addView(makeGridSpacer())
         row2.addView(endBtn)
         cursorEditOverlay.addView(row2)
 
-        // Row 3 (严格 5 等分对齐，形成对称十字方向键): 返回 | ← | ↓ (正对↑下方) | → | ⌫
+        // Row 3: 词← | ← (正左) | 长按滑控 (正中，与复制等按钮完全同尺寸) | → (正右) | 词→
         val row3 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.05f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
+
+        val leftBtn = makeCompactCursorBtn("←", 16f, false, onClick = null)
+        attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
+
+        cursorGestureTileBtn = makeCompactCursorBtn("长按滑控", 11f, false, onClick = null).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            background = keyBg(currentTheme.keyNormalBg, currentTheme.accentBg, 6)
+        }
+        attachFreeSlideTileTouch(cursorGestureTileBtn)
+
+        val rightBtn = makeCompactCursorBtn("→", 16f, false, onClick = null)
+        attachRepeatCursorTouch(rightBtn, CursorAction.RIGHT)
+
+        val wordRightBtn = makeCompactCursorBtn("词→", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
+
+        cursorFuncBtns.addAll(listOf(wordLeftBtn, wordRightBtn))
+        cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
+        row3.addView(wordLeftBtn)
+        row3.addView(leftBtn)
+        row3.addView(cursorGestureTileBtn)
+        row3.addView(rightBtn)
+        row3.addView(wordRightBtn)
+        cursorEditOverlay.addView(row3)
+
+        // Row 4: 返回 | (空) | ↓ (正下方) | (空) | ⌫
+        val row4 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         cursorBackBtn = makeCompactCursorBtn("返回", 11.5f, true) {
             showBodyPanel(BodyPanel.QWERTY)
         }
-
-        val leftBtn = makeCompactCursorBtn("←", 15f, false, onClick = null)
-        attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
-
-        val downBtn = makeCompactCursorBtn("↓", 15f, false, onClick = null)
+        val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
         attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
 
-        val rightBtn = makeCompactCursorBtn("→", 15f, false, onClick = null)
-        attachRepeatCursorTouch(rightBtn, CursorAction.RIGHT)
-
-        cursorDelBtn = makeCompactCursorBtn("⌫", 14.5f, true, onClick = null)
+        cursorDelBtn = makeCompactCursorBtn("⌫", 15f, true, onClick = null)
         attachRepeatDeleteTouch(cursorDelBtn)
 
-        cursorPrimaryBtns.addAll(listOf(leftBtn, downBtn, rightBtn))
-        row3.addView(cursorBackBtn)
-        row3.addView(leftBtn)
-        row3.addView(downBtn)
-        row3.addView(rightBtn)
-        row3.addView(cursorDelBtn)
-        cursorEditOverlay.addView(row3)
-
-        // Row 4: 居中紧凑小图块「长按滑控」（长按不松手即弹出全键盘手写式上下左右自由滑控画布）
-        val row4 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                0.78f
-            ).apply { topMargin = dp(2) }
-        }
-        cursorGestureTileBtn = Button(this).apply {
-            text = "长按滑控"
-            isAllCaps = false
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
-            typeface = Typeface.DEFAULT_BOLD
-            includeFontPadding = false
-            stateListAnimator = null
-            elevation = 0f
-            setTextColor(Color.parseColor(currentTheme.keyText))
-            background = keyBg(currentTheme.keyNormalBg, currentTheme.accentBg, 8)
-            minWidth = 0
-            minimumWidth = 0
-            minHeight = 0
-            minimumHeight = 0
-            setPadding(dp(16), 0, dp(16), 0)
-            layoutParams = LinearLayout.LayoutParams(dp(106), ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                setMargins(dp(2), dp(1), dp(2), dp(1))
-            }
-        }
-        attachFreeSlideTileTouch(cursorGestureTileBtn)
-        row4.addView(cursorGestureTileBtn)
+        cursorPrimaryBtns.add(downBtn)
+        row4.addView(cursorBackBtn)
+        row4.addView(makeGridSpacer())
+        row4.addView(downBtn)
+        row4.addView(makeGridSpacer())
+        row4.addView(cursorDelBtn)
         cursorEditOverlay.addView(row4)
     }
 
@@ -2307,14 +2308,12 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun refreshCursorPreview() {
-        if (!::cursorPreviewText.isInitialized || activePanel != BodyPanel.CURSOR_EDIT) return
-        val snap = CursorController.readSnapshot(currentInputConnection)
-        val posInfo = when {
-            snap.selectedLen > 0 -> "已选${snap.selectedLen}字"
-            snap.totalLen >= 0 -> "${snap.cursorPos}/${snap.totalLen}"
-            else -> "就绪"
+        if (activePanel != BodyPanel.CURSOR_EDIT) return
+        // 保留实时插入点读取功能（仅移除光标面板顶部的预览条界面），供手写滑控与精准选区使用
+        CursorController.readSnapshot(currentInputConnection)
+        if (isGestureSlideActive) {
+            updateGesturePadPreview()
         }
-        cursorPreviewText.text = "[$posInfo]  ${snap.beforeSnippet}▎${snap.afterSnippet}"
     }
 
     private fun executeCursorAction(action: CursorAction) {
@@ -2400,9 +2399,6 @@ class PureInputMethodService : InputMethodService() {
         }
         val text = "[$posInfo]  ${snap.beforeSnippet}▎${snap.afterSnippet}"
         cursorGesturePadView.updatePreview(text)
-        if (::cursorPreviewText.isInitialized) {
-            cursorPreviewText.text = text
-        }
     }
 
     /**
@@ -2887,13 +2883,82 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 9. 离线 6 语种翻译面板 ====================
+    // ==================== 9. 离线双固定翻译面板（简中=繁中 | 中文=英语） ====================
+
+    private fun restoreTranslatePairState(srcCode: String?, dstCode: String?) {
+        val s = TransLang.byCode(srcCode)
+        val d = TransLang.byCode(dstCode)
+        when {
+            s == TransLang.ZH_TW && d == TransLang.ZH_CN -> {
+                transActiveGroup = 1
+                transG1Reversed = true
+            }
+            s == TransLang.ZH_CN && d == TransLang.ZH_TW -> {
+                transActiveGroup = 1
+                transG1Reversed = false
+            }
+            s == TransLang.EN -> {
+                transActiveGroup = 2
+                transG2Reversed = true
+            }
+            d == TransLang.EN -> {
+                transActiveGroup = 2
+                transG2Reversed = false
+            }
+            else -> {
+                transActiveGroup = 1
+                transG1Reversed = false
+            }
+        }
+        syncCurrentTranslateLangs()
+    }
+
+    private fun syncCurrentTranslateLangs() {
+        if (transActiveGroup == 1) {
+            transSrcLang = if (transG1Reversed) TransLang.ZH_TW else TransLang.ZH_CN
+            transDstLang = if (transG1Reversed) TransLang.ZH_CN else TransLang.ZH_TW
+        } else {
+            transSrcLang = if (transG2Reversed) TransLang.EN else TransLang.ZH_CN
+            transDstLang = if (transG2Reversed) TransLang.ZH_CN else TransLang.EN
+        }
+    }
+
+    private fun makeTransPairLabel(textStr: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = textStr
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun makeTransEqButton(onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = "="
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(22)
+            )
+            setOnClickListener { onClick() }
+        }
+    }
 
     private fun buildTranslateOverlay() {
         translateOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(6), dp(5), dp(6), dp(5))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -2902,49 +2967,101 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
+        // 顶部固定双翻译组：[简中 = 繁中]  [中文 = 英语]    [读框] [返回]
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(34)
+                dp(32)
             ).apply { bottomMargin = dp(4) }
         }
 
-        transSrcBtn = makeMiniPill(transSrcLang.label, currentTheme.funcKeyBg) {
-            transSrcLang = TransLang.next(transSrcLang)
-            if (transSrcLang == transDstLang) transDstLang = TransLang.next(transDstLang)
+        // 第一组：简中 = 繁中（点文字选中简繁组，点 = 立即简繁互译切换）
+        transG1Box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(28)
+            ).apply { marginEnd = dp(5) }
+        }
+        transG1LeftBtn = makeTransPairLabel("简中") {
+            transActiveGroup = 1
+            syncCurrentTranslateLangs()
             persistTranslateLangs()
             runOfflineTranslationAsync()
         }
-        transSwapBtn = makeMiniPill("⇄", currentTheme.toolbarNeutralBg) {
-            val tmp = transSrcLang
-            transSrcLang = transDstLang
-            transDstLang = tmp
+        transG1EqBtn = makeTransEqButton {
+            if (transActiveGroup == 1) {
+                transG1Reversed = !transG1Reversed
+            } else {
+                transActiveGroup = 1
+            }
+            syncCurrentTranslateLangs()
             persistTranslateLangs()
             runOfflineTranslationAsync()
         }
-        transDstBtn = makeMiniPill(transDstLang.label, currentTheme.accentBg) {
-            transDstLang = TransLang.next(transDstLang)
-            if (transDstLang == transSrcLang) transDstLang = TransLang.next(transDstLang)
+        transG1RightBtn = makeTransPairLabel("繁中") {
+            transActiveGroup = 1
+            syncCurrentTranslateLangs()
             persistTranslateLangs()
             runOfflineTranslationAsync()
         }
+        transG1Box.addView(transG1LeftBtn)
+        transG1Box.addView(transG1EqBtn)
+        transG1Box.addView(transG1RightBtn)
+
+        // 第二组：中文 = 英语（点文字选中中英组，点 = 立即中英互译切换）
+        transG2Box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(28)
+            ).apply { marginEnd = dp(4) }
+        }
+        transG2LeftBtn = makeTransPairLabel("中文") {
+            transActiveGroup = 2
+            syncCurrentTranslateLangs()
+            persistTranslateLangs()
+            runOfflineTranslationAsync()
+        }
+        transG2EqBtn = makeTransEqButton {
+            if (transActiveGroup == 2) {
+                transG2Reversed = !transG2Reversed
+            } else {
+                transActiveGroup = 2
+            }
+            syncCurrentTranslateLangs()
+            persistTranslateLangs()
+            runOfflineTranslationAsync()
+        }
+        transG2RightBtn = makeTransPairLabel("英语") {
+            transActiveGroup = 2
+            syncCurrentTranslateLangs()
+            persistTranslateLangs()
+            runOfflineTranslationAsync()
+        }
+        transG2Box.addView(transG2LeftBtn)
+        transG2Box.addView(transG2EqBtn)
+        transG2Box.addView(transG2RightBtn)
 
         val spacer = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
         }
 
-        transReadBoxBtn = makeMiniPill("读输入框", currentTheme.toolbarNeutralBg) {
+        transReadBoxBtn = makeCompactPill("读框", currentTheme.toolbarNeutralBg, "#FFFFFF", 26) {
             readHostTextAndTranslate()
         }
-        transCloseBtn = makeMiniPill("返回", currentTheme.secondaryAccentBg) {
+        transCloseBtn = makeCompactPill("返回", currentTheme.secondaryAccentBg, "#FFFFFF", 26) {
             showBodyPanel(BodyPanel.QWERTY)
         }
 
-        topRow.addView(transSrcBtn)
-        topRow.addView(transSwapBtn)
-        topRow.addView(transDstBtn)
+        topRow.addView(transG1Box)
+        topRow.addView(transG2Box)
         topRow.addView(spacer)
         topRow.addView(transReadBoxBtn)
         topRow.addView(transCloseBtn)
@@ -2952,7 +3069,8 @@ class PureInputMethodService : InputMethodService() {
 
         transSourcePreview = TextView(this).apply {
             text = "原文：请在输入框打字或点下方“语音译”，再一键离线翻译"
-            textSize = 12f
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            includeFontPadding = false
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             setTextColor(Color.parseColor(currentTheme.idleHintText))
@@ -2961,7 +3079,7 @@ class PureInputMethodService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(5) }
+            ).apply { bottomMargin = dp(4) }
         }
         translateOverlay.addView(transSourcePreview)
 
@@ -2971,11 +3089,12 @@ class PureInputMethodService : InputMethodService() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            ).apply { bottomMargin = dp(6) }
+            ).apply { bottomMargin = dp(5) }
         }
         transResultPreview = TextView(this).apply {
-            text = "译文将显示在此（支持简中/繁中/英/日/韩/越纯离线互译）"
-            textSize = 15f
+            text = "支持 简中 / 繁中(完整OpenCC) / 英语 纯离线互译"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            includeFontPadding = false
             setTextColor(Color.parseColor(currentTheme.keyText))
             setPadding(dp(10), dp(8), dp(10), dp(8))
             setOnClickListener {
@@ -2990,10 +3109,10 @@ class PureInputMethodService : InputMethodService() {
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36))
         }
 
-        transVoiceBtn = makeNumpadCell("🎙 语音译", 13f, true, isVerticalWeighted = false, weight = 1f) {
+        transVoiceBtn = makeNumpadCell("🎙 语音译", 12.5f, true, isVerticalWeighted = false, weight = 1f) {
             if (isSensitiveLocked) {
                 flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
                 return@makeNumpadCell
@@ -3007,7 +3126,7 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
-        transReplaceBtn = makeNumpadCell("替换原句", 13f, false, isVerticalWeighted = false, weight = 1f) {
+        transReplaceBtn = makeNumpadCell("替换原句", 12.5f, false, isVerticalWeighted = false, weight = 1f) {
             if (transResultText.isNotEmpty()) {
                 val ic = currentInputConnection
                 if (ic != null) {
@@ -3027,14 +3146,14 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
-        transInsertBtn = makeNumpadCell("追加上屏", 13f, true, isVerticalWeighted = false, weight = 1f) {
+        transInsertBtn = makeNumpadCell("追加上屏", 12.5f, true, isVerticalWeighted = false, weight = 1f) {
             if (transResultText.isNotEmpty()) {
                 currentInputConnection?.commitText(transResultText, 1)
                 flashStatus("译文已追加上屏", currentTheme.statusNormalText)
             }
         }
 
-        transSaveVaultBtn = makeNumpadCell("存剪贴板", 13f, false, isVerticalWeighted = false, weight = 1f) {
+        transSaveVaultBtn = makeNumpadCell("存剪贴板", 12.5f, false, isVerticalWeighted = false, weight = 1f) {
             if (transResultText.isNotEmpty()) {
                 EncryptedClipboardManager.saveToVault(
                     this, transResultText, source = "离线翻译", writeDecoyToSystem = decoyClipboardGuard
@@ -3048,6 +3167,7 @@ class PureInputMethodService : InputMethodService() {
         actionRow.addView(transInsertBtn)
         actionRow.addView(transSaveVaultBtn)
         translateOverlay.addView(actionRow)
+        refreshTranslateLangButtons()
     }
 
     private fun openTranslatePanelWithAutoRead() {
@@ -3068,9 +3188,34 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun refreshTranslateLangButtons() {
-        if (!::transSrcBtn.isInitialized) return
-        transSrcBtn.text = transSrcLang.label
-        transDstBtn.text = transDstLang.label
+        if (!::transG1Box.isInitialized) return
+        val t = currentTheme
+        val g1Active = transActiveGroup == 1
+        val g2Active = transActiveGroup == 2
+
+        transG1LeftBtn.text = if (transG1Reversed) "繁中" else "简中"
+        transG1RightBtn.text = if (transG1Reversed) "简中" else "繁中"
+        transG2LeftBtn.text = if (transG2Reversed) "英语" else "中文"
+        transG2RightBtn.text = if (transG2Reversed) "中文" else "英语"
+
+        fun stylePair(box: LinearLayout, left: TextView, eq: TextView, right: TextView, active: Boolean) {
+            box.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (active) t.keyNormalBg else t.funcKeyBg))
+                cornerRadius = dp(7).toFloat()
+                if (active) {
+                    setStroke(dp(1), Color.parseColor(t.accentBg))
+                }
+            }
+            left.setTextColor(Color.parseColor(if (active) t.keyText else t.funcKeyText))
+            left.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            right.setTextColor(Color.parseColor(if (active) (if (t.isLight) t.accentBg else t.statusPinyinText) else t.funcKeyText))
+            right.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            eq.setTextColor(Color.parseColor(if (active) t.accentText else t.funcKeyText))
+            eq.background = roundedBg(if (active) t.accentBg else t.candidateBarBg, 5)
+        }
+
+        stylePair(transG1Box, transG1LeftBtn, transG1EqBtn, transG1RightBtn, g1Active)
+        stylePair(transG2Box, transG2LeftBtn, transG2EqBtn, transG2RightBtn, g2Active)
     }
 
     private fun readHostTextAndTranslate() {
@@ -3091,7 +3236,7 @@ class PureInputMethodService : InputMethodService() {
         if (text.isEmpty()) {
             transResultText = ""
             transSourcePreview.text = "原文：(输入框为空，可先打字或点下方“🎙 语音译”)"
-            transResultPreview.text = "支持 简中 / 繁中(完整OpenCC) / 英语 / 日语 / 韩语 / 越南语 纯离线互译"
+            transResultPreview.text = "支持 简中 / 繁中(完整OpenCC) / 英语 纯离线互译"
             return
         }
         runOfflineTranslationAsync()
@@ -3102,7 +3247,12 @@ class PureInputMethodService : InputMethodService() {
         val sl = transSrcLang
         val dl = transDstLang
         if (src.isEmpty()) return
-        transSourcePreview.text = "原文(${sl.label})：$src"
+        val dirLabel = if (transActiveGroup == 1) {
+            if (transG1Reversed) "繁中→简中" else "简中→繁中"
+        } else {
+            if (transG2Reversed) "英语→中文" else "中文→英语"
+        }
+        transSourcePreview.text = "原文($dirLabel)：$src"
         transResultPreview.text = "离线翻译中..."
 
         auxExecutor.execute {
@@ -3879,13 +4029,13 @@ class PureInputMethodService : InputMethodService() {
                 styleCandidateChip(chip, highlight = hi)
             }
         }
-        if (::candBackToToolbarBtn.isInitialized) {
-            candBackToToolbarBtn.setColorFilter(Color.parseColor(theme.funcKeyText), PorterDuff.Mode.SRC_IN)
-            candBackToToolbarBtn.background = keyBg(theme.candidateBarBg, theme.funcKeyBg, 8)
-        }
         if (::candidateExpandBtn.isInitialized) {
             candidateExpandBtn.setTextColor(Color.parseColor(theme.funcKeyText))
             candidateExpandBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
+        }
+        if (::candDismissBtn.isInitialized) {
+            candDismissBtn.setTextColor(Color.parseColor(theme.idleHintText))
+            candDismissBtn.background = keyBg(theme.candidateBarBg, theme.funcKeyBg, 6)
         }
 
         if (::pinyinExpandedOverlay.isInitialized) {
@@ -3994,12 +4144,9 @@ class PureInputMethodService : InputMethodService() {
 
         if (::translateOverlay.isInitialized) {
             translateOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
-            transSrcBtn.background = roundedBg(theme.funcKeyBg, 6)
-            transSrcBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            transSwapBtn.background = roundedBg(theme.toolbarNeutralBg, 6)
-            transDstBtn.background = roundedBg(theme.accentBg, 6)
-            transReadBoxBtn.background = roundedBg(theme.toolbarNeutralBg, 6)
-            transCloseBtn.background = roundedBg(theme.secondaryAccentBg, 6)
+            refreshTranslateLangButtons()
+            transReadBoxBtn.background = roundedBg(theme.toolbarNeutralBg, 5)
+            transCloseBtn.background = roundedBg(theme.secondaryAccentBg, 5)
             transSourcePreview.background = roundedBg(theme.candidateBarBg, 6)
             transSourcePreview.setTextColor(Color.parseColor(theme.idleHintText))
             (transResultPreview.parent as? View)?.background = roundedBg(theme.keyNormalBg, 8)
@@ -4032,8 +4179,6 @@ class PureInputMethodService : InputMethodService() {
 
         if (::cursorEditOverlay.isInitialized) {
             cursorEditOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
-            cursorPreviewText.setTextColor(Color.parseColor(theme.statusPinyinText))
-            cursorPreviewText.background = roundedBg(theme.candidateBarBg, 5)
             for (b in cursorPrimaryBtns) {
                 b.setTextColor(Color.parseColor(theme.keyText))
                 b.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 6)
@@ -4976,10 +5121,12 @@ class PureInputMethodService : InputMethodService() {
 
     private fun renderPinyinCandidatesInPlace(list: List<PinyinCandidate>) {
         showingPinyinMode = true
-        iconToolbar.visibility = View.GONE
-        transientStatusRow.visibility = View.GONE
+        if (!voiceRecorder.isActive() && !isTranscribing) {
+            transientStatusRow.visibility = View.GONE
+            iconToolbar.visibility = View.VISIBLE
+        }
         candidateRowWrapper.visibility = View.VISIBLE
-        candBackToToolbarBtn.visibility = View.GONE
+        candDismissBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.VISIBLE
         candidateExpandBtn.text = if (activePanel == BodyPanel.PINYIN_EXPANDED) "∧" else "∨"
         candidateScroll.scrollTo(0, 0)
@@ -5092,11 +5239,13 @@ class PureInputMethodService : InputMethodService() {
     private fun renderPredictionsInPlace(preds: List<String>) {
         showingPinyinMode = false
         activePredictionWords = preds
-        iconToolbar.visibility = View.GONE
-        transientStatusRow.visibility = View.GONE
+        if (!voiceRecorder.isActive() && !isTranscribing) {
+            transientStatusRow.visibility = View.GONE
+            iconToolbar.visibility = View.VISIBLE
+        }
         candidateRowWrapper.visibility = View.VISIBLE
-        candBackToToolbarBtn.visibility = View.VISIBLE
         candidateExpandBtn.visibility = View.GONE
+        candDismissBtn.visibility = View.VISIBLE
         candidateScroll.scrollTo(0, 0)
 
         val count = minOf(preds.size, CANDIDATE_POOL_SIZE)
@@ -5119,7 +5268,7 @@ class PureInputMethodService : InputMethodService() {
         activePinyinCandidates = emptyList()
         activePredictionWords = emptyList()
         candidateRowWrapper.visibility = View.GONE
-        candBackToToolbarBtn.visibility = View.GONE
+        candDismissBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
             transientStatusRow.visibility = View.GONE
@@ -5296,7 +5445,6 @@ class PureInputMethodService : InputMethodService() {
         statusView.setTextColor(Color.parseColor(colorHex))
         statusStopVoiceBtn.visibility = if (showStopBtn) View.VISIBLE else View.GONE
         iconToolbar.visibility = View.GONE
-        candidateRowWrapper.visibility = View.GONE
         transientStatusRow.visibility = View.VISIBLE
     }
 
@@ -5309,16 +5457,12 @@ class PureInputMethodService : InputMethodService() {
             candidateRowWrapper.visibility = View.GONE
             emojiSearchHeaderRow.visibility = View.VISIBLE
             emojiSearchResultBar.visibility = View.VISIBLE
-        } else if (composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()) {
-            emojiSearchHeaderRow.visibility = View.GONE
-            emojiSearchResultBar.visibility = View.GONE
-            iconToolbar.visibility = View.GONE
-            candidateRowWrapper.visibility = View.VISIBLE
         } else {
             emojiSearchHeaderRow.visibility = View.GONE
             emojiSearchResultBar.visibility = View.GONE
-            candidateRowWrapper.visibility = View.GONE
             iconToolbar.visibility = View.VISIBLE
+            val hasCandidates = composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()
+            candidateRowWrapper.visibility = if (hasCandidates) View.VISIBLE else View.GONE
         }
         updateToolbarIconTints()
     }

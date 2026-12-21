@@ -64,7 +64,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全功能版 v1.0.13"
+            text = "听写输入法 · 离线全功能版 v1.0.14"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -78,7 +78,7 @@ class MainActivity : Activity() {
         root.addView(reportView)
 
         dictInfoView = TextView(this).apply {
-            text = "正在检测全中文词库、全表情库、6语种翻译库与离线语音模型..."
+            text = "正在检测全中文词库、全表情库、简繁/中英翻译库与离线语音模型..."
             textSize = 12f
             setTextColor(Color.parseColor("#93C5FD"))
             setPadding(0, 0, 0, dp(12))
@@ -535,7 +535,7 @@ class MainActivity : Activity() {
                 dictInfoView.text = buildString {
                     appendLine("全中文词库：拼音/简拼 $pCount 词 | 下文联想 $bCount 条")
                     appendLine("全量表情库：$eCount 个表情（支持中文/拼音/英文离线检索）")
-                    appendLine("离线翻译库：简繁OpenCC ${tStats.first} 条 | 6语整句 ${tStats.second} 条 | 词典 ${tStats.third} 条")
+                    appendLine("离线翻译库：简繁OpenCC ${tStats.first} 条 | 中英整句 ${tStats.second} 条 | 词典 ${tStats.third} 条")
                     append("离线语音：${if (hasAsr) "SenseVoice INT8 已内置" else "未内置"} | 加密剪贴库：$vaultCount 条")
                 }
             }
@@ -558,7 +558,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.12 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.13 一致，直接覆盖升级免卸载")
         }
     }
 
