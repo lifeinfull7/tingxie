@@ -58,7 +58,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全中文一体版 v1.0.6"
+            text = "听写输入法 · 离线全中文一体版 v1.0.7"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -95,7 +95,7 @@ class MainActivity : Activity() {
         root.addView(setupRow)
 
         // 7 色键盘皮肤选择器
-        root.addView(sectionTitle("键盘皮肤（7 色可选，键盘顶栏点“皮肤”也能随时切）"))
+        root.addView(sectionTitle("键盘皮肤（7 色可选，也可点键盘左上角四格工具栏切换）"))
         val skinRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
@@ -134,13 +134,25 @@ class MainActivity : Activity() {
         refreshThemeSwatches()
 
         // 现场测试区
-        root.addView(sectionTitle("现场验收（换肤预览 / 长句语音面板 / 英文大写固定 / 无自动纠错）"))
+        root.addView(sectionTitle("现场验收（6 图标工具栏 / 九宫格数字键盘 / 换肤 / 语音 / 熔断）"))
         root.addView(EditText(this).apply {
-            hint = "普通测试框：点这里呼出键盘预览皮肤、试打 zh/zd/zml 或语音"
+            hint = "普通测试框：点 123 切九宫格数字，顶部 6 图标切工具/表情/光标/语音"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             background = cardBg("#1C2028")
             setPadding(dp(12), dp(10), dp(12), dp(10))
+        })
+        root.addView(EditText(this).apply {
+            hint = "数字测试框：点击此处自动弹出九宫格数字键盘"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            background = cardBg("#1C2028")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
         })
         root.addView(EditText(this).apply {
             hint = "密码测试框：点击此处立即触发红色安全熔断"
@@ -366,7 +378,7 @@ class MainActivity : Activity() {
             val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
             Toast.makeText(
                 this,
-                if (granted) "离线录音权限已开启，可直接在键盘点“语音”或“语音面板”说话" else "未授予录音权限，离线语音暂不可用",
+                if (granted) "离线录音权限已开启，可直接在键盘点麦克风说话" else "未授予录音权限，离线语音暂不可用",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -425,7 +437,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：后续版本支持直接覆盖升级，免卸载")
+            append("✓ 持久签名：与 v1.0.6 一致，可直接覆盖升级免卸载")
         }
     }
 
