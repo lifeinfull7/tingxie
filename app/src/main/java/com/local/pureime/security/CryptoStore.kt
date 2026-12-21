@@ -103,7 +103,8 @@ object CryptoStore {
         val customDecoyText: String = "",
         val transSrcLang: String = "zh-CN",
         val transDstLang: String = "en",
-        val toolbarIds: List<String> = ToolbarCatalog.DEFAULT_IDS
+        val toolbarIds: List<String> = ToolbarCatalog.DEFAULT_IDS,
+        val traditionalInput: Boolean = false
     )
 
     fun loadSettings(context: Context): ImeSettings {
@@ -129,7 +130,8 @@ object CryptoStore {
                 customDecoyText = obj.optString("customDecoyText", ""),
                 transSrcLang = obj.optString("transSrcLang", "zh-CN"),
                 transDstLang = obj.optString("transDstLang", "en"),
-                toolbarIds = parsedToolbar
+                toolbarIds = parsedToolbar,
+                traditionalInput = obj.optBoolean("traditionalInput", false)
             )
         } catch (_: Exception) {
             ImeSettings()
@@ -148,6 +150,7 @@ object CryptoStore {
             put("transSrcLang", settings.transSrcLang)
             put("transDstLang", settings.transDstLang)
             put("toolbarIds", tbArr)
+            put("traditionalInput", settings.traditionalInput)
         }
         encryptAndWriteBlob(context, FILE_SETTINGS, obj.toString())
     }

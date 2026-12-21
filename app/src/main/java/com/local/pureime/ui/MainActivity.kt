@@ -64,7 +64,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全功能版 v1.0.9"
+            text = "听写输入法 · 离线全功能版 v1.0.10"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -100,10 +100,9 @@ class MainActivity : Activity() {
         })
         root.addView(setupRow)
 
-        // 现场测试区（带多行文本预填，方便直接体验上下左右/按词/文首文尾/精准滑轨定位）
-        root.addView(sectionTitle("现场验收（四向精准光标 / 自定义工具栏＋ / 翻译 / 加密剪贴板）"))
+        root.addView(sectionTitle("现场验收（4x3宫格 / 分栏拼音候选翻页 / 安全粘贴直出 / 精准光标）"))
         root.addView(EditText(this).apply {
-            setText("第一行：测试听写输入法精准光标上下左右移动。\n第二行：支持按词移动光标、跳到文首文尾，还能拖动滑轨精确定位插入位置。")
+            setText("第一行：打 zhishu 后点候选栏右侧 ∨ 体验分栏式拼音候选（左拆分提示、中分栏字、右翻页与重输）。\n第二行：点左上角四格弹出 4×3 宫格，点 <I> 的“安全粘贴”直接粘贴最近一条。")
             setTextColor(Color.WHITE)
             textSize = 14f
             minLines = 3
@@ -136,8 +135,8 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         })
 
-        // 自定义工具栏图标管理（同步键盘顶栏“＋”按钮）
-        root.addView(sectionTitle("自定义工具栏图标（点击勾选放入/移出顶部工具栏，键盘里点“＋”也能随时改）"))
+        // 定制工具栏图标管理
+        root.addView(sectionTitle("定制工具栏图标（点击勾选放入/移出；也可在键盘左上角四格→定制工具栏调整）"))
         toolbarConfigContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -146,7 +145,7 @@ class MainActivity : Activity() {
             val cur = CryptoStore.loadSettings(this)
             CryptoStore.saveSettings(this, cur.copy(toolbarIds = ToolbarCatalog.DEFAULT_IDS))
             refreshToolbarConfigUi()
-            Toast.makeText(this, "工具栏已恢复默认图标（数字/表情/光标/翻译/剪贴板/语音）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "工具栏已恢复默认图标", Toast.LENGTH_SHORT).show()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -188,7 +187,6 @@ class MainActivity : Activity() {
         root.addView(skinRow2)
         refreshThemeSwatches()
 
-        // 加密剪贴板与虚假读取保护设置
         val settings = CryptoStore.loadSettings(this)
         root.addView(sectionTitle("加密剪贴板 & 虚假读取保护（防其他 App 偷读剪贴板）"))
         decoyGuardCheck = CheckBox(this).apply {
@@ -247,7 +245,6 @@ class MainActivity : Activity() {
         })
         root.addView(clipManageRow)
 
-        // 语音与纠错开关
         root.addView(sectionTitle("语音与纠错行为开关（默认关闭）"))
         autoStopCheck = CheckBox(this).apply {
             text = "说话停顿 3.5 秒自动结束录音（建议保持关闭，防长句中途换气截断）"
@@ -418,7 +415,6 @@ class MainActivity : Activity() {
         toolbarConfigContainer.removeAllViews()
         val enabled = CryptoStore.loadSettings(this).toolbarIds.toMutableList()
 
-        // 3 列紧凑网格展示 11 个可放入工具栏的图标开关
         val cols = 3
         var i = 0
         while (i < ToolbarCatalog.ALL.size) {
@@ -562,7 +558,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.8 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.9 一致，直接覆盖升级免卸载")
         }
     }
 

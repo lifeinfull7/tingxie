@@ -18,11 +18,7 @@ data class VaultClipItem(
 )
 
 /**
- * 输入法内部真实加密剪贴板 + 系统剪贴板虚假读取保护：
- * - 真实复制内容、历史记录与敏感文本全部通过 AndroidKeyStore AES-256-GCM 加密存在私有文件 real_clipboard.enc
- * - 在输入法内点“安全复制 / 安全剪切”时，真实内容从始至终不进入 Android 系统剪贴板
- * - 每次复制或检测到外部复制后，立即向 Android 系统剪贴板写入随机无意义占位文本，
- *   其他应用（银行/主流 App）读取系统剪贴板时只能拿到无意义占位符
+ * 输入法内部真实加密剪贴板 + 系统剪贴板虚假读取保护
  */
 object EncryptedClipboardManager {
 
@@ -36,7 +32,6 @@ object EncryptedClipboardManager {
     )
     private val hexChars = "0123456789abcdef"
 
-    // 记录近期写入系统剪贴板的虚假占位符，防止监听回调自我触发死循环
     private val recentDecoys: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
     @Volatile
     private var lastWriteTimestamp = 0L
@@ -71,9 +66,6 @@ object EncryptedClipboardManager {
         return false
     }
 
-    /**
-     * 向 Android 系统剪贴板写入一条随机无意义占位文本，遮蔽真实剪贴板。
-     */
     fun writeDecoyToSystemClipboard(context: Context): String {
         val decoy = generateRandomDecoy(context)
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -95,9 +87,6 @@ object EncryptedClipboardManager {
         return decoy
     }
 
-    /**
-     * 加密保存真实内容到输入法内部剪贴板数据库；并按需立刻向系统剪贴板写入无意义占位文本。
-     */
     fun saveToVault(
         context: Context,
         realText: String,
@@ -128,15 +117,9 @@ object EncryptedClipboardManager {
         return if (writeDecoyToSystem) writeDecoyToSystemClipboard(context) else ""
     }
 
-    /**
-     * 巡检/拦截外部系统复制：
-     * 如果发现系统剪贴板里出现了真实内容（非我们生成的占位符），
-     * 瞬间将其加密吸入输入法内部真实剪贴板，并立刻用随机无意义占位文本覆写系统剪贴板。
-     */
     fun interceptSystemClipboardIfNeeded(context: Context): Boolean {
         val settings = CryptoStore.loadSettings(context)
         if (!settings.decoyClipboardGuard) return false
-        // 刚写入占位符的 300ms 保护窗内忽略回弹通知
         if (System.currentTimeMillis() - lastWriteTimestamp < 300L) return false
 
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -154,6 +137,13 @@ object EncryptedClipboardManager {
         } catch (_: Exception) {
             false
         }
+    }
+
+    /**
+     * 严格按最近复制时间戳返回最新一条真实复制内容（供“安全粘贴”直出，不弹窗）。
+     */
+    fun loadLatest(context: Context): VaultClipItem? {
+        return loadHistory(context).maxByOrNull { it.timestamp }
     }
 
     fun loadHistory(context: Context): List<VaultClipItem> {
@@ -175,7 +165,6 @@ object EncryptedClipboardManager {
                     )
                 )
             }
-            // 置顶项在前，同组按最新时间排序
             result.sortedWith(compareByDescending<VaultClipItem> { it.pinned }.thenByDescending { it.timestamp })
         } catch (_: Exception) {
             emptyList()
