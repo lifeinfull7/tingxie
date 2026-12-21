@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PureIME v1.0.5 离线全中文词库与联想库构建脚本（仅在 GitHub Actions 打包阶段运行）：
+听写输入法 v1.0.6 离线全中文词库与联想库构建脚本（仅在 GitHub Actions 打包阶段运行）：
 1. 拉取开源雾凇拼音 (iDvel/rime-ice) 全量中文词库（8105/41448单字 + base + ext + tencent + others）
 2. 融合现代高频聊天词汇提权（覆盖全拼音首字母如 ZH / ZD / ZML / SM / NH / WSM 等日常口语词）
 3. 生成只读 SQLite 拼音/简拼库: app/src/main/assets/pinyin.db (最高 38 万词条)
@@ -26,7 +26,6 @@ MAX_PREDICT_PER_PREV = 50
 MAX_PREDICT_TOTAL = 900000
 
 CHAT_HIGH_FREQ_BOOST = [
-    # ZH 高频聊天常用双字词 (40+)
     ("之后", "zhi hou"), ("最后", "zui hou"), ("正好", "zheng hao"), ("最好", "zui hao"),
     ("真好", "zhen hao"), ("账号", "zhang hao"), ("招呼", "zhao hu"), ("找回", "zhao hui"),
     ("只好", "zhi hao"), ("做好", "zuo hao"), ("总会", "zong hui"), ("真话", "zhen hua"),
@@ -39,7 +38,6 @@ CHAT_HIGH_FREQ_BOOST = [
     ("早回", "zao hui"), ("在乎", "zai hu"), ("再会", "zai hui"), ("再婚", "zai hun"),
     ("早婚", "zao hun"), ("脏话", "zang hua"),
 
-    # ZD 高频聊天常用双字词 (40+)
     ("知道", "zhi dao"), ("真的", "zhen de"), ("找到", "zhao dao"), ("早点", "zao dian"),
     ("值得", "zhi de"), ("重点", "zhong dian"), ("自动", "zi dong"), ("最大", "zui da"),
     ("最低", "zui di"), ("账单", "zhang dan"), ("指定", "zhi ding"), ("针对", "zhen dui"),
@@ -51,7 +49,6 @@ CHAT_HIGH_FREQ_BOOST = [
     ("折断", "zhe duan"), ("周到", "zhou dao"), ("做东", "zuo dong"), ("阻挡", "zu dang"),
     ("占道", "zhan dao"), ("作对", "zuo dui"), ("砸店", "za dian"), ("真多", "zhen duo"),
 
-    # 全字母高频口语词提权
     ("怎么了", "zen me le"), ("肿么了", "zhong me le"), ("怎么啦", "zen me la"),
     ("怎么样", "zen me yang"), ("怎么办", "zen me ban"), ("怎么回事", "zen me hui shi"),
     ("为什么", "wei shen me"), ("在干嘛", "zai gan ma"), ("吃饭了吗", "chi fan le ma"),

@@ -8,12 +8,6 @@ import java.lang.reflect.Constructor
 import java.lang.reflect.Method
 import kotlin.math.sqrt
 
-/**
- * SenseVoice-Small (INT8) 纯离线语音引擎：
- * - 新增【长语音智能能量谷底分段解码】：超过 18 秒的长普通话自动在停顿气口切分（每段 12~20 秒），
- *   逐段解码后无缝拼接，彻底解决长句只识别开头、后半段丢失的问题
- * - 默认严格原样输出识别结果，不自动纠错改字（仅当用户主动开启替换表时才应用）
- */
 class SherpaSenseVoiceEngine(private val context: Context) {
 
     companion object {
@@ -160,18 +154,14 @@ class SherpaSenseVoiceEngine(private val context: Context) {
         }
     }
 
-    /**
-     * 超过 18 秒的长普通话：在 11s~19s 区间内寻找音量最低的气口停顿点切分，
-     * 保证每段都在 SenseVoice 最佳识别窗口内，完整识别到最后一个字。
-     */
     private fun splitLongAudio(samples: FloatArray): List<FloatArray> {
         if (samples.size <= MAX_SINGLE_CHUNK_SAMPLES) {
             return listOf(samples.copyOf())
         }
         val list = ArrayList<FloatArray>()
         var start = 0
-        val win = 1600 // 100ms 能量检测窗
-        val step = 800 // 50ms 步进
+        val win = 1600
+        val step = 800
 
         while (start < samples.size) {
             val remain = samples.size - start
@@ -220,7 +210,6 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     private fun postProcessText(raw: String): String {
         var text = tagRegex.replace(raw, "").trim()
         if (text.isEmpty()) return ""
-        // 严格尊重“不能自动纠错”：仅当用户在主界面主动开启替换表时才执行替换
         val replaces = CryptoStore.loadVoiceReplacePairs(context)
         for ((from, to) in replaces) {
             if (text.contains(from)) {

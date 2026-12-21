@@ -22,7 +22,7 @@ GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", "")
 def api_get_json(url):
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "PureIME-Builder",
+        "User-Agent": "TingxieIME-Builder",
     }
     if GITHUB_TOKEN:
         headers["Authorization"] = f"Bearer {GITHUB_TOKEN}"

@@ -7,12 +7,6 @@ import android.media.MediaRecorder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
-/**
- * 纯内存 16kHz PCM 长语音离线录音器（最高支持 90 秒连续普通话）：
- * - 默认不提前静音截断（彻底解决说长句中途换气只识别开头的问题）
- * - 可按需开启“3.5秒长停顿自动断句”
- * - 实时输出归一化音量 0..1 驱动语音面板波形条，绝不写磁盘
- */
 class VoiceRecorder {
 
     companion object {
@@ -55,7 +49,6 @@ class VoiceRecorder {
             return false
         }
 
-        // 优先使用 MIC 获得更稳定的人声增益，避免部分机型 VOICE_RECOGNITION 降噪过狠截断尾音
         val recorder = tryCreateRecorder(MediaRecorder.AudioSource.MIC, minBufBytes)
             ?: tryCreateRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION, minBufBytes)
 
@@ -72,7 +65,7 @@ class VoiceRecorder {
 
         audioRecord = recorder
         workerThread = Thread({
-            val chunk = ShortArray(1600) // 100ms 帧
+            val chunk = ShortArray(1600)
             var hasHeardSpeech = false
             var speechDurationMs = 0L
             var trailingSilenceMs = 0L
@@ -156,7 +149,7 @@ class VoiceRecorder {
                 audioRecord = null
                 isRecording.set(false)
             }
-        }, "PureIME-AudioRecord").apply { start() }
+        }, "TingxieIME-AudioRecord").apply { start() }
 
         return true
     }
@@ -210,12 +203,9 @@ class VoiceRecorder {
         }
     }
 
-    /**
-     * 温和裁剪首尾静音，绝不误切轻声长句尾音；若整体声音偏轻则完整保留原始录音。
-     */
     private fun trimSilenceSafely(samples: FloatArray): FloatArray {
         if (samples.size < SAMPLE_RATE / 4) return FloatArray(0)
-        val win = 400 // 25ms
+        val win = 400
         var firstSpeech = -1
         var lastSpeech = -1
         var idx = 0
@@ -232,11 +222,10 @@ class VoiceRecorder {
             }
             idx += win
         }
-        // 如果录音超过 0.5 秒但声音偏轻，直接保留完整音频交给模型识别，不丢弃尾音
         if (firstSpeech < 0 || lastSpeech <= firstSpeech) {
             return if (samples.size >= SAMPLE_RATE / 2) samples else FloatArray(0)
         }
-        val pad = (SAMPLE_RATE * 2) / 5 // 首尾各留 400ms 保护缓冲
+        val pad = (SAMPLE_RATE * 2) / 5
         val start = maxOf(0, firstSpeech - pad)
         val end = minOf(samples.size, lastSpeech + pad)
         return samples.copyOfRange(start, end)

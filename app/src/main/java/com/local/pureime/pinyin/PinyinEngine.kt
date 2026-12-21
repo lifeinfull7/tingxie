@@ -86,7 +86,6 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 1. 精确全拼匹配
         database.rawQuery(
             "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 40",
             arrayOf(input)
@@ -98,7 +97,6 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 2. 精确简拼匹配（单字、zh/zd 双字、zml/wsm 多字均走索引毫秒级返回）
         database.rawQuery(
             "SELECT word, freq FROM words WHERE initials = ? ORDER BY freq DESC LIMIT 60",
             arrayOf(input)
@@ -110,7 +108,6 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 2.5 混合声母简拼匹配（如 zhd -> zd；shm -> sm）
         if (input.length >= 3 && (input.contains("zh") || input.contains("ch") || input.contains("sh"))) {
             val collapsed = collapseRetroflex(input)
             if (collapsed != input && collapsed.length >= 2) {
@@ -127,7 +124,6 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 3. 候选不足时补充前缀区间扫描
         val upperBound = nextPrefix(input)
         if (input.length >= 2 && bestMap.size < 20 && upperBound != null) {
             database.rawQuery(
@@ -155,7 +151,6 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 4. 长拼音整句贪心切分 + 前缀逐词上屏（严格按用户输入原样切分，绝不做强行自动纠错）
         if (input.length >= 4) {
             val sentence = buildGreedySentence(database, input)
             if (sentence != null && sentence.length >= 2 && !bestMap.containsKey(sentence)) {

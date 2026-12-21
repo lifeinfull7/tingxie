@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 中央麦克风胶囊 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,25c-4.97,0 -9,4.03 -9,9v16c0,4.97 4.03,9 9,9s9,-4.03 9,-9V34c0,-4.97 -4.03,-9 -9,-9z" />
+
+    <!-- 麦克风青色声栅 -->
+    <path
+        android:strokeColor="#0EA5E9"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M50.5,37h7 M50.5,42h7 M50.5,47h7" />
+
+    <!-- 麦克风 U 型支架与立柱 -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:pathData="M38,49c0,8.84 7.16,16 16,16s16,-7.16 16,-16 M54,65v8" />
+
+    <!-- 左侧青色声波 -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M32,37v10" />
+    <path
+        android:strokeColor="#67E8F9"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="round"
+        android:pathData="M25,34v16" />
+
+    <!-- 右侧青色声波 -->
+    <path
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:pathData="M76,37v10" />
+    <path
+        android:strokeColor="#67E8F9"
+        android:strokeWidth="3.0"
+        android:strokeLineCap="round"
+        android:pathData="M83,34v16" />
+
+    <!-- 底部极简键盘按键条（寓意语音听写 + 输入法） -->
+    <path
+        android:fillColor="#7DD3FC"
+        android:pathData="M31,77h8c1.1,0 2,0.9 2,2v2c0,1.1 -0.9,2 -2,2h-8c-1.1,0 -2,-0.9 -2,-2v-2c0,-1.1 0.9,-2 2,-2z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M45,77h18c1.1,0 2,0.9 2,2v2c0,1.1 -0.9,2 -2,2H45c-1.1,0 -2,-0.9 -2,-2v-2c0,-1.1 0.9,-2 2,-2z" />
+    <path
+        android:fillColor="#7DD3FC"
+        android:pathData="M69,77h8c1.1,0 2,0.9 2,2v2c0,1.1 -0.9,2 -2,2h-8c-1.1,0 -2,-0.9 -2,-2v-2c0,-1.1 0.9,-2 2,-2z" />
+</vector>

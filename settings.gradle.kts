@@ -16,5 +16,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "PureIME"
+rootProject.name = "TingxieIME"
 include(":app")

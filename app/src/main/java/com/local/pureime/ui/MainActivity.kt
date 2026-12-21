@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.provider.Settings
@@ -42,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var blacklistInput: EditText
     private lateinit var autoStopCheck: CheckBox
     private lateinit var voiceReplaceCheck: CheckBox
+    private val themeSwatches = ArrayList<Pair<KeyboardTheme, Button>>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,8 +58,9 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "净音输入法 · 离线全中文一体版 v1.0.5"
+            text = "听写输入法 · 离线全中文一体版 v1.0.6"
             textSize = 20f
+            typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
         })
 
@@ -91,10 +94,49 @@ class MainActivity : Activity() {
         })
         root.addView(setupRow)
 
+        // 7 色键盘皮肤选择器
+        root.addView(sectionTitle("键盘皮肤（7 色可选，键盘顶栏点“皮肤”也能随时切）"))
+        val skinRow1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val skinRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        themeSwatches.clear()
+        KeyboardTheme.ALL.forEachIndexed { idx, themeItem ->
+            val btn = Button(this).apply {
+                isAllCaps = false
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                layoutParams = LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                    setMargins(dp(3), 0, dp(3), 0)
+                }
+                setOnClickListener {
+                    val cur = CryptoStore.loadSettings(this@MainActivity)
+                    CryptoStore.saveSettings(this@MainActivity, cur.copy(themeId = themeItem.id))
+                    refreshThemeSwatches()
+                    Toast.makeText(
+                        this@MainActivity,
+                        "已切换皮肤：${themeItem.displayName}（点击下方测试框即时预览）",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+            themeSwatches.add(themeItem to btn)
+            if (idx < 4) skinRow1.addView(btn) else skinRow2.addView(btn)
+        }
+        root.addView(skinRow1)
+        root.addView(skinRow2)
+        refreshThemeSwatches()
+
         // 现场测试区
-        root.addView(sectionTitle("现场验收（零闪烁打字 / 长句语音面板 / 英文大写固定 / 无自动纠错）"))
+        root.addView(sectionTitle("现场验收（换肤预览 / 长句语音面板 / 英文大写固定 / 无自动纠错）"))
         root.addView(EditText(this).apply {
-            hint = "普通测试框：试打 zh/zd/zml、双击⇧固定大写、点“语音面板”说长普通话"
+            hint = "普通测试框：点这里呼出键盘预览皮肤、试打 zh/zd/zml 或语音"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             background = cardBg("#1C2028")
@@ -113,7 +155,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         })
 
-        // 语音与纠错开关（均默认关闭，严格不自动纠错、不中途截断长句）
+        // 语音与纠错开关
         root.addView(sectionTitle("语音与纠错行为开关（默认全部关闭）"))
         val settings = CryptoStore.loadSettings(this)
 
@@ -141,7 +183,7 @@ class MainActivity : Activity() {
         }
         root.addView(voiceReplaceCheck)
 
-        // 手动语音替换表（仅勾选上方开关才生效）
+        // 手动语音替换表
         root.addView(sectionTitle("可选：手动语音词替换表（每行 旧词=新词，不勾选上方开关不生效）"))
         voiceReplaceInput = EditText(this).apply {
             hint = "例如：\n讯飞=讯飞"
@@ -282,6 +324,26 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshSecurityReport()
+        refreshThemeSwatches()
+    }
+
+    private fun refreshThemeSwatches() {
+        val currentId = CryptoStore.loadSettings(this).themeId
+        for ((themeItem, btn) in themeSwatches) {
+            val selected = themeItem.id == currentId
+            btn.text = if (selected) "✓ ${themeItem.displayName}" else themeItem.displayName
+            val textColor = if (themeItem.id == "snow") "#0F172A" else "#FFFFFF"
+            btn.setTextColor(Color.parseColor(textColor))
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(themeItem.swatchHex))
+                cornerRadius = dp(8).toFloat()
+                if (selected) {
+                    setStroke(dp(2), Color.parseColor(if (themeItem.isLight) "#2563EB" else "#FFFFFF"))
+                } else {
+                    setStroke(dp(1), Color.parseColor("#475569"))
+                }
+            }
+        }
     }
 
     private fun requestAudioPermission() {
@@ -363,7 +425,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 本地加密：AndroidKeyStore AES-256-GCM · 严格无自动纠错")
+            append("✓ 持久签名：后续版本支持直接覆盖升级，免卸载")
         }
     }
 

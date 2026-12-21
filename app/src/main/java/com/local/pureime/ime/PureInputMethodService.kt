@@ -32,6 +32,7 @@ import com.local.pureime.predict.PredictEngine
 import com.local.pureime.security.ClipboardShredder
 import com.local.pureime.security.CryptoStore
 import com.local.pureime.security.SensitiveDetector
+import com.local.pureime.ui.KeyboardTheme
 import com.local.pureime.ui.MainActivity
 import java.util.concurrent.Executors
 
@@ -58,9 +59,13 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var asrEngine: SherpaSenseVoiceEngine
     private val voiceRecorder = VoiceRecorder()
 
-    // 固定结构视图引用（创建一次，永不 removeAllViews 重建，彻底消除打字闪烁）
+    // 当前皮肤（实时原位换色，零重建零闪烁）
+    private var currentTheme: KeyboardTheme = KeyboardTheme.ALL[0]
+
+    // 固定结构视图引用
     private lateinit var rootContainer: LinearLayout
     private lateinit var statusView: TextView
+    private lateinit var skinToggleBtn: Button
     private lateinit var voiceQuickBtn: Button
     private lateinit var voicePanelBtn: Button
     private lateinit var privatePanelToggleBtn: Button
@@ -76,15 +81,27 @@ class PureInputMethodService : InputMethodService() {
 
     private lateinit var bodyStack: FrameLayout
     private lateinit var keyboardRowsContainer: LinearLayout
+
+    // 等高覆盖层：私有直输面板 + 大屏语音面板 + 7色皮肤面板
     private lateinit var privatePanelOverlay: LinearLayout
+    private lateinit var privatePanelTitle: TextView
+    private lateinit var privatePanelCloseBtn: Button
     private lateinit var privatePanelList: LinearLayout
 
-    // 弹出式大屏语音输入面板（等高覆盖键盘区，零跳动零闪烁）
+    private lateinit var skinPanelOverlay: LinearLayout
+    private lateinit var skinPanelTitle: TextView
+    private lateinit var skinPanelCloseBtn: Button
+    private val skinOptionButtons = ArrayList<Pair<KeyboardTheme, Button>>()
+
     private lateinit var voicePanelOverlay: LinearLayout
     private lateinit var voicePanelStatusText: TextView
+    private lateinit var voiceMeterTrack: FrameLayout
     private lateinit var voiceVolumeBarFill: View
     private lateinit var voiceMainActionBtn: Button
+    private lateinit var voiceCancelBtn: Button
+    private lateinit var voiceDelBtn: Button
     private lateinit var voiceAutoStopToggleBtn: Button
+    private lateinit var voiceBackBtn: Button
 
     // 34 个固定按键引用
     private val gridKeyButtons = ArrayList<ArrayList<Button>>()
@@ -102,6 +119,7 @@ class PureInputMethodService : InputMethodService() {
     private var lastShiftTapTime = 0L
     private var isSymbolMode = false
     private var isPrivatePanelVisible = false
+    private var isSkinPanelVisible = false
     private var isVoicePanelVisible = false
     private var isSensitiveLocked = false
     private var isPasswordLocked = false
@@ -162,7 +180,9 @@ class PureInputMethodService : InputMethodService() {
         pinyinEngine = PinyinEngine(applicationContext)
         predictEngine = PredictEngine(applicationContext)
         asrEngine = SherpaSenseVoiceEngine(applicationContext)
-        voiceAutoStopOnSilence = CryptoStore.loadSettings(applicationContext).voiceAutoStopOnSilence
+        val settings = CryptoStore.loadSettings(applicationContext)
+        voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
+        currentTheme = KeyboardTheme.byId(settings.themeId)
         pinyinExecutor.execute { pinyinEngine.ensureOpen() }
         predictExecutor.execute { predictEngine.ensureOpen() }
     }
@@ -170,9 +190,13 @@ class PureInputMethodService : InputMethodService() {
     override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onCreateInputView(): View {
+        val settings = CryptoStore.loadSettings(this)
+        currentTheme = KeyboardTheme.byId(settings.themeId)
+        voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
+
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#14161A"))
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
             setPadding(dp(4), dp(6), dp(4), dp(8))
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -180,7 +204,7 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 固定高度顶部状态与功能栏（拼音缓冲直接原位显示在此，窗口高度永不跳变）
+        // 1. 固定高度顶部状态与功能栏
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -194,37 +218,45 @@ class PureInputMethodService : InputMethodService() {
         statusView = TextView(this).apply {
             text = "● 离线中文 · 零联网"
             textSize = 12f
-            setTextColor(Color.parseColor("#4ADE80"))
+            setTextColor(Color.parseColor(currentTheme.statusNormalText))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        privatePanelToggleBtn = makeToolbarButton("私密", "#263042") {
+        skinToggleBtn = makeToolbarButton("皮肤", currentTheme.toolbarNeutralBg) {
+            toggleSkinPanel()
+        }
+
+        privatePanelToggleBtn = makeToolbarButton("私密", currentTheme.toolbarNeutralBg) {
             togglePrivatePanel()
         }
 
-        voiceQuickBtn = makeToolbarButton("语音", "#1E40AF") {
+        voiceQuickBtn = makeToolbarButton("语音", currentTheme.accentBg) {
             handleQuickVoiceTap()
         }
 
-        voicePanelBtn = makeToolbarButton("语音面板", "#0F766E") {
+        voicePanelBtn = makeToolbarButton("语音面板", currentTheme.secondaryAccentBg) {
             openVoicePanelAndListen(autoStart = true)
         }
 
-        shredBtn = makeToolbarButton("粉碎", "#5C1E24") {
+        shredBtn = makeToolbarButton("粉碎", currentTheme.toolbarShredBg) {
             val ok = ClipboardShredder.shred(this)
-            flashStatus(if (ok) "剪贴板已覆写清空" else "剪贴板清空失败", if (ok) "#FBBF24" else "#F87171")
+            flashStatus(
+                if (ok) "剪贴板已覆写清空" else "剪贴板清空失败",
+                if (ok) currentTheme.statusWarnText else currentTheme.statusDangerText
+            )
         }
 
         toolbar.addView(statusView)
+        toolbar.addView(skinToggleBtn)
         toolbar.addView(privatePanelToggleBtn)
         toolbar.addView(voiceQuickBtn)
         toolbar.addView(voicePanelBtn)
         toolbar.addView(shredBtn)
         rootContainer.addView(toolbar)
 
-        // 2. 固定高度横滑候选词/40+下文联想栏（使用 60 个预分配复用视图，零重建零闪烁）
+        // 2. 固定高度横滑候选词/40+下文联想栏（60 个预分配复用槽位，零闪烁）
         candidateContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -234,7 +266,7 @@ class PureInputMethodService : InputMethodService() {
 
         candidateScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setBackgroundColor(Color.parseColor("#181C24"))
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(40)
@@ -243,7 +275,7 @@ class PureInputMethodService : InputMethodService() {
         }
         rootContainer.addView(candidateScroll)
 
-        // 3. 固定高度主体区 FrameLayout：底层标准键盘 + 顶层大屏语音面板 + 私有直输面板（完全等高覆盖，切换零闪烁）
+        // 3. 固定高度主体区 FrameLayout：底层键盘 + 私密面板 + 皮肤面板 + 大屏语音面板
         bodyStack = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -264,13 +296,15 @@ class PureInputMethodService : InputMethodService() {
         buildPrivatePanelOverlay()
         bodyStack.addView(privatePanelOverlay)
 
+        buildSkinPanelOverlay()
+        bodyStack.addView(skinPanelOverlay)
+
         buildVoicePanelOverlay()
         bodyStack.addView(voicePanelOverlay)
 
         rootContainer.addView(bodyStack)
 
-        updateKeyboardVisuals()
-        refreshStatusBar()
+        applyThemeInPlace(currentTheme)
         showIdleCandidateHint()
         return rootContainer
     }
@@ -279,13 +313,19 @@ class PureInputMethodService : InputMethodService() {
         super.onStartInputView(info, restarting)
         stopDeleteRepeat()
 
-        // 宿主 App 仅刷新光标触发 restarting=true 时，避免重置当前面板或引起闪烁
+        // 即使 restarting=true，也同步检查主界面是否刚切换了 7 色皮肤，做到秒切换零闪烁
+        val settings = CryptoStore.loadSettings(this)
+        voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
+        val desiredTheme = KeyboardTheme.byId(settings.themeId)
+        if (::rootContainer.isInitialized && desiredTheme.id != currentTheme.id) {
+            applyThemeInPlace(desiredTheme)
+        }
+
         if (restarting && ::keyboardRowsContainer.isInitialized) {
             return
         }
 
         cachedBlacklist = CryptoStore.loadBlacklist(this)
-        voiceAutoStopOnSilence = CryptoStore.loadSettings(this).voiceAutoStopOnSilence
         val result = SensitiveDetector.evaluate(info, cachedBlacklist)
         isSensitiveLocked = result.isSensitive
         isPasswordLocked = result.isPassword
@@ -294,6 +334,7 @@ class PureInputMethodService : InputMethodService() {
         resetComposing(commitRaw = false)
         lastCommittedWord = null
         hidePrivatePanel()
+        hideSkinPanel()
         if (isSensitiveLocked) {
             closeVoicePanel(cancelRecording = true)
         }
@@ -328,6 +369,7 @@ class PureInputMethodService : InputMethodService() {
         voiceRecorder.cancelAndWipe()
         resetComposing(commitRaw = false)
         hidePrivatePanel()
+        hideSkinPanel()
         closeVoicePanel(cancelRecording = true)
         showIdleCandidateHint()
         uiHandler.removeCallbacks(idleReleaseRunnable)
@@ -348,6 +390,179 @@ class PureInputMethodService : InputMethodService() {
         super.onDestroy()
     }
 
+    // ==================== 7 色皮肤原位无闪烁切换 ====================
+
+    private fun applyThemeInPlace(theme: KeyboardTheme) {
+        currentTheme = theme
+        if (!::rootContainer.isInitialized) return
+
+        rootContainer.setBackgroundColor(Color.parseColor(theme.rootBg))
+        candidateScroll.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+        idleHintView.setTextColor(Color.parseColor(theme.idleHintText))
+
+        // 重置候选池样式缓存并原位刷新当前可见候选词
+        for (i in 0 until CANDIDATE_POOL_SIZE) {
+            val chip = candidatePool[i]
+            chip.tag = null
+            if (chip.visibility == View.VISIBLE) {
+                styleCandidateChip(chip, highlight = (showingPinyinMode && i == 0))
+            }
+        }
+
+        // 刷新顶栏按钮底色
+        skinToggleBtn.background = roundedBg(theme.toolbarNeutralBg, 6)
+        privatePanelToggleBtn.background = roundedBg(theme.toolbarNeutralBg, 6)
+        shredBtn.background = roundedBg(theme.toolbarShredBg, 6)
+
+        // 刷新私密面板配色
+        if (::privatePanelOverlay.isInitialized) {
+            privatePanelOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
+            privatePanelTitle.setTextColor(Color.parseColor(theme.statusPinyinText))
+            privatePanelCloseBtn.background = roundedBg(theme.secondaryAccentBg, 6)
+            if (isPrivatePanelVisible) renderPrivatePanelItems()
+        }
+
+        // 刷新皮肤面板配色
+        if (::skinPanelOverlay.isInitialized) {
+            skinPanelOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
+            skinPanelTitle.setTextColor(Color.parseColor(theme.statusPinyinText))
+            skinPanelCloseBtn.background = roundedBg(theme.secondaryAccentBg, 6)
+            refreshSkinPanelButtons()
+        }
+
+        // 刷新大屏语音面板配色
+        if (::voicePanelOverlay.isInitialized) {
+            voicePanelOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
+            voiceMeterTrack.background = roundedBg(theme.meterTrackBg, 6)
+            voiceVolumeBarFill.background = roundedBg(theme.meterFillBg, 6)
+            voiceCancelBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
+            voiceCancelBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            voiceDelBtn.background = keyBg("#5C1E24", "#991B1B", 6)
+            voiceDelBtn.setTextColor(Color.WHITE)
+            voiceBackBtn.background = keyBg(theme.secondaryAccentBg, theme.secondaryAccentPressedBg, 6)
+            voiceBackBtn.setTextColor(Color.WHITE)
+            if (!voiceRecorder.isActive() && !isTranscribing) {
+                voicePanelStatusText.setTextColor(Color.parseColor(theme.statusPinyinText))
+            }
+        }
+
+        updateKeyboardVisuals()
+        updateVoicePanelControls()
+        refreshStatusBar()
+    }
+
+    private fun buildSkinPanelOverlay() {
+        skinPanelOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        skinPanelTitle = TextView(this).apply {
+            text = "选择键盘皮肤（7 色即时切换，纯本地保存）"
+            textSize = 12f
+            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        skinPanelCloseBtn = makeToolbarButton("返回键盘", currentTheme.secondaryAccentBg) {
+            hideSkinPanel()
+        }
+        headerRow.addView(skinPanelTitle)
+        headerRow.addView(skinPanelCloseBtn)
+        skinPanelOverlay.addView(headerRow)
+
+        skinOptionButtons.clear()
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(2))
+        }
+
+        KeyboardTheme.ALL.forEachIndexed { idx, themeItem ->
+            val btn = Button(this).apply {
+                isAllCaps = false
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                minWidth = 0
+                minimumWidth = 0
+                minHeight = dp(52)
+                minimumHeight = dp(52)
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                layoutParams = LinearLayout.LayoutParams(0, dp(52), 1f).apply {
+                    setMargins(dp(4), dp(2), dp(4), dp(2))
+                }
+                setOnClickListener {
+                    val curSettings = CryptoStore.loadSettings(this@PureInputMethodService)
+                    CryptoStore.saveSettings(
+                        this@PureInputMethodService,
+                        curSettings.copy(themeId = themeItem.id)
+                    )
+                    applyThemeInPlace(themeItem)
+                    flashStatus("已切换皮肤：${themeItem.displayName}", currentTheme.statusNormalText)
+                }
+            }
+            skinOptionButtons.add(themeItem to btn)
+            if (idx < 4) row1.addView(btn) else row2.addView(btn)
+        }
+
+        skinPanelOverlay.addView(row1)
+        skinPanelOverlay.addView(row2)
+        refreshSkinPanelButtons()
+    }
+
+    private fun refreshSkinPanelButtons() {
+        for ((themeItem, btn) in skinOptionButtons) {
+            val selected = themeItem.id == currentTheme.id
+            btn.text = if (selected) "✓ ${themeItem.displayName}" else themeItem.displayName
+            val textColor = if (themeItem.id == "snow") "#0F172A" else "#FFFFFF"
+            btn.setTextColor(Color.parseColor(textColor))
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(themeItem.swatchHex))
+                cornerRadius = dp(10).toFloat()
+                if (selected) {
+                    setStroke(dp(2), Color.parseColor(if (themeItem.isLight) "#2563EB" else "#FFFFFF"))
+                } else {
+                    setStroke(dp(1), Color.parseColor("#64748B"))
+                }
+            }
+        }
+    }
+
+    private fun toggleSkinPanel() {
+        if (isSkinPanelVisible) {
+            hideSkinPanel()
+        } else {
+            hidePrivatePanel()
+            closeVoicePanel(cancelRecording = false)
+            refreshSkinPanelButtons()
+            isSkinPanelVisible = true
+            skinPanelOverlay.visibility = View.VISIBLE
+        }
+    }
+
+    private fun hideSkinPanel() {
+        isSkinPanelVisible = false
+        if (::skinPanelOverlay.isInitialized) {
+            skinPanelOverlay.visibility = View.GONE
+        }
+    }
+
     // ==================== 零闪烁预分配：键盘网格 + 候选池 ====================
 
     private fun initCandidatePool() {
@@ -356,7 +571,7 @@ class PureInputMethodService : InputMethodService() {
 
         idleHintView = TextView(this).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.parseColor(currentTheme.idleHintText))
             setPadding(dp(8), dp(4), dp(8), dp(4))
             maxLines = 1
         }
@@ -367,8 +582,8 @@ class PureInputMethodService : InputMethodService() {
             val chip = TextView(this).apply {
                 textSize = 14f
                 gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#E5E7EB"))
-                background = keyBg("#232A38", "#3B82F6", 8)
+                setTextColor(Color.parseColor(currentTheme.candidateNormalText))
+                background = keyBg(currentTheme.candidateNormalBg, currentTheme.candidatePressedBg, 8)
                 setPadding(dp(11), dp(4), dp(11), dp(4))
                 minHeight = dp(32)
                 visibility = View.GONE
@@ -442,7 +657,7 @@ class PureInputMethodService : InputMethodService() {
                 }
                 val r = rowIdx
                 val c = colIdx
-                val btn = makeKeyButton(keyCode, "#20242C", "#3B4252", weight, null)
+                val btn = makeKeyButton(keyCode, currentTheme.keyNormalBg, currentTheme.keyPressedBg, weight, null)
 
                 when {
                     r == 2 && c == rowKeys.lastIndex -> {
@@ -471,21 +686,20 @@ class PureInputMethodService : InputMethodService() {
             keyboardRowsContainer.addView(rowLayout)
         }
 
-        // 底部功能行（固定创建一次）
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(0, dp(2), 0, dp(2))
         }
-        symbolToggleBtn = makeKeyButton("123", "#2B313B", "#4B5563", 1.35f) {
+        symbolToggleBtn = makeKeyButton("123", currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 1.35f) {
             resetComposing(commitRaw = true)
             isSymbolMode = !isSymbolMode
             updateKeyboardVisuals()
             refreshStatusBar()
         }
-        langToggleBtn = makeKeyButton("中", "#0F766E", "#115E59", 1.15f) {
+        langToggleBtn = makeKeyButton("中", currentTheme.secondaryAccentBg, currentTheme.secondaryAccentPressedBg, 1.15f) {
             if (isPasswordLocked) {
-                flashStatus("密码框锁定直输字符", "#F87171")
+                flashStatus("密码框锁定直输字符", currentTheme.statusDangerText)
                 return@makeKeyButton
             }
             resetComposing(commitRaw = true)
@@ -495,24 +709,24 @@ class PureInputMethodService : InputMethodService() {
             refreshStatusBar()
             if (composingPinyin.isEmpty()) showIdleCandidateHint()
         }
-        commaBtn = makeKeyButton("，", "#20242C", "#3B4252", 0.9f) {
+        commaBtn = makeKeyButton("，", currentTheme.keyNormalBg, currentTheme.keyPressedBg, 0.9f) {
             val ch = if (isChineseMode && !isSymbolMode) "，" else ","
             commitFirstOrRaw()
             currentInputConnection?.commitText(ch, 1)
             lastCommittedWord = null
             showIdleCandidateHint()
         }
-        spaceBtn = makeKeyButton("空格", "#20242C", "#3B4252", 3.4f) {
+        spaceBtn = makeKeyButton("空格", currentTheme.keyNormalBg, currentTheme.keyPressedBg, 3.4f) {
             handleSpaceKey()
         }
-        periodBtn = makeKeyButton("。", "#20242C", "#3B4252", 0.9f) {
+        periodBtn = makeKeyButton("。", currentTheme.keyNormalBg, currentTheme.keyPressedBg, 0.9f) {
             val ch = if (isChineseMode && !isSymbolMode) "。" else "."
             commitFirstOrRaw()
             currentInputConnection?.commitText(ch, 1)
             lastCommittedWord = null
             showIdleCandidateHint()
         }
-        enterBtn = makeKeyButton("回车", "#1D4ED8", "#2563EB", 1.6f) {
+        enterBtn = makeKeyButton("回车", currentTheme.accentBg, currentTheme.accentPressedBg, 1.6f) {
             handleEnterKey()
         }
 
@@ -525,11 +739,9 @@ class PureInputMethodService : InputMethodService() {
         keyboardRowsContainer.addView(bottomRow)
     }
 
-    /**
-     * 仅原位刷新按钮文案和背景色，彻底杜绝删除/重建 View 导致的键盘闪烁。
-     */
     private fun updateKeyboardVisuals() {
         if (gridKeyButtons.isEmpty()) return
+        val t = currentTheme
         val sourceRows = if (isSymbolMode) symbolRows else letterRows
         val showUpper = !isSymbolMode && !isChineseMode && (shiftState != ShiftState.LOWER)
 
@@ -545,26 +757,30 @@ class PureInputMethodService : InputMethodService() {
                             btn.text = "ABC"
                             btn.textSize = 13f
                             btn.typeface = Typeface.DEFAULT
-                            btn.background = keyBg("#2B313B", "#4B5563", 6)
+                            btn.setTextColor(Color.parseColor(t.funcKeyText))
+                            btn.background = keyBg(t.funcKeyBg, t.funcKeyPressedBg, 6)
                         } else {
                             when (shiftState) {
                                 ShiftState.LOWER -> {
                                     btn.text = "⇧"
                                     btn.textSize = 16f
                                     btn.typeface = Typeface.DEFAULT
-                                    btn.background = keyBg("#2B313B", "#4B5563", 6)
+                                    btn.setTextColor(Color.parseColor(t.funcKeyText))
+                                    btn.background = keyBg(t.funcKeyBg, t.funcKeyPressedBg, 6)
                                 }
                                 ShiftState.SHIFT_ONCE -> {
                                     btn.text = "⇧"
                                     btn.textSize = 16f
                                     btn.typeface = Typeface.DEFAULT_BOLD
-                                    btn.background = keyBg("#2563EB", "#3B82F6", 6)
+                                    btn.setTextColor(Color.parseColor(t.accentText))
+                                    btn.background = keyBg(t.accentBg, t.accentPressedBg, 6)
                                 }
                                 ShiftState.CAPS_LOCK -> {
                                     btn.text = "⇪锁定"
                                     btn.textSize = 12f
                                     btn.typeface = Typeface.DEFAULT_BOLD
-                                    btn.background = keyBg("#0284C7", "#0369A1", 6)
+                                    btn.setTextColor(Color.parseColor(t.accentText))
+                                    btn.background = keyBg(t.capsLockBg, t.accentPressedBg, 6)
                                 }
                             }
                         }
@@ -572,7 +788,8 @@ class PureInputMethodService : InputMethodService() {
                     r == 2 && c == rowBtns.lastIndex -> {
                         btn.text = "⌫"
                         btn.textSize = 16f
-                        btn.background = keyBg("#2B313B", "#991B1B", 6)
+                        btn.setTextColor(Color.parseColor(t.funcKeyText))
+                        btn.background = keyBg(t.funcKeyBg, "#991B1B", 6)
                     }
                     else -> {
                         val display = if (showUpper && rawKey.length == 1) rawKey.uppercase() else rawKey
@@ -580,25 +797,43 @@ class PureInputMethodService : InputMethodService() {
                             btn.text = display
                         }
                         btn.textSize = 17f
+                        btn.setTextColor(Color.parseColor(t.keyText))
+                        btn.background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
                     }
                 }
             }
         }
 
         symbolToggleBtn.text = if (isSymbolMode) "ABC" else "123"
+        symbolToggleBtn.setTextColor(Color.parseColor(t.funcKeyText))
+        symbolToggleBtn.background = keyBg(t.funcKeyBg, t.funcKeyPressedBg, 6)
+
         langToggleBtn.text = if (isChineseMode) "中" else "EN"
+        langToggleBtn.setTextColor(Color.parseColor(if (isChineseMode) t.accentText else t.funcKeyText))
         langToggleBtn.background = keyBg(
-            if (isChineseMode) "#0F766E" else "#2B313B",
-            "#115E59",
+            if (isChineseMode) t.secondaryAccentBg else t.funcKeyBg,
+            t.secondaryAccentPressedBg,
             6
         )
+
         commaBtn.text = if (isChineseMode && !isSymbolMode) "，" else ","
+        commaBtn.setTextColor(Color.parseColor(t.keyText))
+        commaBtn.background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
+
         periodBtn.text = if (isChineseMode && !isSymbolMode) "。" else "."
+        periodBtn.setTextColor(Color.parseColor(t.keyText))
+        periodBtn.background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
+
         spaceBtn.text = when {
             isChineseMode -> "空格"
             shiftState == ShiftState.CAPS_LOCK -> "SPACE (大写固定)"
             else -> "SPACE"
         }
+        spaceBtn.setTextColor(Color.parseColor(t.keyText))
+        spaceBtn.background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
+
+        enterBtn.setTextColor(Color.parseColor(t.accentText))
+        enterBtn.background = keyBg(t.accentBg, t.accentPressedBg, 6)
     }
 
     // ==================== 弹出式大屏离线语音输入面板 ====================
@@ -607,7 +842,7 @@ class PureInputMethodService : InputMethodService() {
         voicePanelOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#121722"))
+            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
             setPadding(dp(12), dp(10), dp(12), dp(10))
             visibility = View.GONE
             isClickable = true
@@ -621,34 +856,32 @@ class PureInputMethodService : InputMethodService() {
             text = "离线大屏语音输入 · 长句完整识别（最长 90 秒）"
             textSize = 13f
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#93C5FD"))
+            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
             setPadding(0, dp(2), 0, dp(8))
         }
         voicePanelOverlay.addView(voicePanelStatusText)
 
-        // 实时音量能量条容器
-        val meterTrack = FrameLayout(this).apply {
-            background = roundedBg("#1E293B", 6)
+        voiceMeterTrack = FrameLayout(this).apply {
+            background = roundedBg(currentTheme.meterTrackBg, 6)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(10)
             ).apply { bottomMargin = dp(12) }
         }
         voiceVolumeBarFill = View(this).apply {
-            background = roundedBg("#38BDF8", 6)
+            background = roundedBg(currentTheme.meterFillBg, 6)
             layoutParams = FrameLayout.LayoutParams(dp(8), FrameLayout.LayoutParams.MATCH_PARENT)
         }
-        meterTrack.addView(voiceVolumeBarFill)
-        voicePanelOverlay.addView(meterTrack)
+        voiceMeterTrack.addView(voiceVolumeBarFill)
+        voicePanelOverlay.addView(voiceMeterTrack)
 
-        // 中央超大语音触发/结束按钮
         voiceMainActionBtn = Button(this).apply {
             text = "🎙 点此开始说话"
             isAllCaps = false
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = keyBg("#1D4ED8", "#2563EB", 28)
+            background = keyBg(currentTheme.accentBg, currentTheme.accentPressedBg, 28)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(62)
@@ -665,7 +898,6 @@ class PureInputMethodService : InputMethodService() {
         }
         voicePanelOverlay.addView(voiceMainActionBtn)
 
-        // 底部快捷操作栏：取消重录 + 长按连删 + 自动断句开关 + 返回键盘
         val bottomTools = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -675,45 +907,46 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        val cancelBtn = makeKeyButton("取消重录", "#374151", "#4B5563", 1f) {
+        voiceCancelBtn = makeKeyButton("取消重录", currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 1f) {
             voiceRecorder.cancelAndWipe()
             updateVoiceVolumeBar(0f)
             updateVoicePanelControls()
             refreshStatusBar()
             voicePanelStatusText.text = "已清空录音缓存，可随时重新说话"
-            voicePanelStatusText.setTextColor(Color.parseColor("#9CA3AF"))
+            voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.idleHintText))
         }
 
-        val voiceDelBtn = makeKeyButton("⌫ 删字", "#4B1D24", "#991B1B", 0.9f, null)
+        voiceDelBtn = makeKeyButton("⌫ 删字", "#5C1E24", "#991B1B", 0.9f, null)
         attachRepeatDeleteTouch(voiceDelBtn)
 
-        voiceAutoStopToggleBtn = makeKeyButton("自动停:关", "#1F2937", "#374151", 1.15f) {
+        voiceAutoStopToggleBtn = makeKeyButton("自动停:关", currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 1.15f) {
             voiceAutoStopOnSilence = !voiceAutoStopOnSilence
             val old = CryptoStore.loadSettings(this)
             CryptoStore.saveSettings(this, old.copy(voiceAutoStopOnSilence = voiceAutoStopOnSilence))
             updateVoicePanelControls()
             val tip = if (voiceAutoStopOnSilence) "已开：说完停顿3.5秒自动识别" else "已关：说再长也不中途打断，手动点识别"
             voicePanelStatusText.text = tip
-            voicePanelStatusText.setTextColor(Color.parseColor("#FBBF24"))
+            voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusWarnText))
         }
 
-        val backBtn = makeKeyButton("返回键盘", "#0F766E", "#115E59", 1f) {
+        voiceBackBtn = makeKeyButton("返回键盘", currentTheme.secondaryAccentBg, currentTheme.secondaryAccentPressedBg, 1f) {
             closeVoicePanel(cancelRecording = false)
         }
 
-        bottomTools.addView(cancelBtn)
+        bottomTools.addView(voiceCancelBtn)
         bottomTools.addView(voiceDelBtn)
         bottomTools.addView(voiceAutoStopToggleBtn)
-        bottomTools.addView(backBtn)
+        bottomTools.addView(voiceBackBtn)
         voicePanelOverlay.addView(bottomTools)
     }
 
     private fun openVoicePanelAndListen(autoStart: Boolean) {
         if (isSensitiveLocked) {
-            flashStatus("安全熔断中：已禁用语音", "#F87171")
+            flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
             return
         }
         hidePrivatePanel()
+        hideSkinPanel()
         isVoicePanelVisible = true
         voicePanelOverlay.visibility = View.VISIBLE
         updateVoicePanelControls()
@@ -750,16 +983,21 @@ class PureInputMethodService : InputMethodService() {
 
     private fun updateVoicePanelControls() {
         if (!::voiceMainActionBtn.isInitialized) return
+        val t = currentTheme
         voiceAutoStopToggleBtn.text = if (voiceAutoStopOnSilence) "自动停:开" else "自动停:关"
+        voiceAutoStopToggleBtn.setTextColor(Color.parseColor(if (voiceAutoStopOnSilence) t.accentText else t.funcKeyText))
         voiceAutoStopToggleBtn.background = keyBg(
-            if (voiceAutoStopOnSilence) "#1D4ED8" else "#1F2937",
-            "#374151",
+            if (voiceAutoStopOnSilence) t.accentBg else t.funcKeyBg,
+            t.funcKeyPressedBg,
             6
         )
+
+        voicePanelBtn.background = roundedBg(t.secondaryAccentBg, 6)
 
         when {
             isSensitiveLocked -> {
                 voiceQuickBtn.text = "禁语音"
+                voiceQuickBtn.background = roundedBg(t.toolbarNeutralBg, 6)
                 voiceQuickBtn.alpha = 0.45f
                 voicePanelBtn.alpha = 0.45f
             }
@@ -774,31 +1012,31 @@ class PureInputMethodService : InputMethodService() {
             }
             isTranscribing -> {
                 voiceQuickBtn.text = "识别中"
-                voiceQuickBtn.background = roundedBg("#2563EB", 6)
+                voiceQuickBtn.background = roundedBg(t.accentBg, 6)
                 voiceQuickBtn.alpha = 0.85f
                 voicePanelBtn.alpha = 0.85f
 
                 voiceMainActionBtn.text = "⏳ 离线分段识别中..."
-                voiceMainActionBtn.background = keyBg("#2563EB", "#1D4ED8", 28)
+                voiceMainActionBtn.background = keyBg(t.accentBg, t.accentPressedBg, 28)
             }
             else -> {
                 voiceQuickBtn.text = "语音"
-                voiceQuickBtn.background = roundedBg("#1E40AF", 6)
+                voiceQuickBtn.background = roundedBg(t.accentBg, 6)
                 voiceQuickBtn.alpha = 1.0f
                 voicePanelBtn.alpha = 1.0f
 
                 voiceMainActionBtn.text = "🎙 点此开始说话"
-                voiceMainActionBtn.background = keyBg("#1D4ED8", "#2563EB", 28)
+                voiceMainActionBtn.background = keyBg(t.accentBg, t.accentPressedBg, 28)
             }
         }
     }
 
-    // ==================== 私有直输面板（等高覆盖，不引起窗口高度跳动） ====================
+    // ==================== 私有直输面板 ====================
 
     private fun buildPrivatePanelOverlay() {
         privatePanelOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#131823"))
+            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
             setPadding(dp(10), dp(8), dp(10), dp(8))
             visibility = View.GONE
             isClickable = true
@@ -813,17 +1051,17 @@ class PureInputMethodService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, 0, 0, dp(6))
         }
-        val title = TextView(this).apply {
+        privatePanelTitle = TextView(this).apply {
             text = "私密直输（AES 本地加密，直接上屏不走剪贴板）"
             textSize = 12f
-            setTextColor(Color.parseColor("#93C5FD"))
+            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val closeBtn = makeToolbarButton("返回键盘", "#0F766E") {
+        privatePanelCloseBtn = makeToolbarButton("返回键盘", currentTheme.secondaryAccentBg) {
             hidePrivatePanel()
         }
-        headerRow.addView(title)
-        headerRow.addView(closeBtn)
+        headerRow.addView(privatePanelTitle)
+        headerRow.addView(privatePanelCloseBtn)
         privatePanelOverlay.addView(headerRow)
 
         val hScroll = HorizontalScrollView(this).apply {
@@ -845,6 +1083,7 @@ class PureInputMethodService : InputMethodService() {
         if (isPrivatePanelVisible) {
             hidePrivatePanel()
         } else {
+            hideSkinPanel()
             closeVoicePanel(cancelRecording = false)
             cachedPhrases = CryptoStore.loadPhrases(this)
             renderPrivatePanelItems()
@@ -870,7 +1109,7 @@ class PureInputMethodService : InputMethodService() {
             privatePanelList.addView(TextView(this).apply {
                 text = "暂无私有短语，请在主界面添加"
                 textSize = 13f
-                setTextColor(Color.parseColor("#9CA3AF"))
+                setTextColor(Color.parseColor(currentTheme.idleHintText))
                 setPadding(dp(8), dp(12), dp(8), dp(12))
             })
             return
@@ -881,8 +1120,8 @@ class PureInputMethodService : InputMethodService() {
                 text = preview
                 isAllCaps = false
                 textSize = 13f
-                setTextColor(Color.parseColor("#E5E7EB"))
-                background = keyBg("#1F2937", "#374151", 8)
+                setTextColor(Color.parseColor(currentTheme.keyText))
+                background = keyBg(currentTheme.keyNormalBg, currentTheme.keyPressedBg, 8)
                 minWidth = 0
                 minimumWidth = 0
                 setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -892,7 +1131,7 @@ class PureInputMethodService : InputMethodService() {
                 ).apply { setMargins(dp(4), 0, dp(4), 0) }
                 setOnClickListener {
                     currentInputConnection?.commitText(phrase, 1)
-                    flashStatus("已直写上屏(未走剪贴板)", "#34D399")
+                    flashStatus("已直写上屏(未走剪贴板)", currentTheme.statusNormalText)
                 }
             }
             privatePanelList.addView(chip)
@@ -974,7 +1213,7 @@ class PureInputMethodService : InputMethodService() {
 
     private fun handleQuickVoiceTap() {
         if (isSensitiveLocked) {
-            flashStatus("安全熔断中：已禁用语音", "#F87171")
+            flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
             return
         }
         if (isTranscribing) return
@@ -989,7 +1228,7 @@ class PureInputMethodService : InputMethodService() {
         if (isSensitiveLocked || isTranscribing) return
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            flashStatus("请先在主界面授予本地录音权限", "#FBBF24")
+            flashStatus("请先在主界面授予本地录音权限", currentTheme.statusWarnText)
             val intent = Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra("request_audio_perm", true)
@@ -999,7 +1238,7 @@ class PureInputMethodService : InputMethodService() {
         }
 
         if (!asrEngine.isModelBundled()) {
-            flashStatus("未检测到内置语音模型", "#F87171")
+            flashStatus("未检测到内置语音模型", currentTheme.statusDangerText)
             return
         }
 
@@ -1018,11 +1257,12 @@ class PureInputMethodService : InputMethodService() {
                     if (voiceRecorder.isActive()) {
                         val icon = if (speaking) "● 说话中" else "● 聆听中"
                         val tip = String.format("%s %.1fs（说完点停止）", icon, sec)
+                        val color = if (speaking) currentTheme.statusDangerText else currentTheme.statusWarnText
                         statusView.text = tip
-                        statusView.setTextColor(Color.parseColor(if (speaking) "#F87171" else "#FBBF24"))
+                        statusView.setTextColor(Color.parseColor(color))
                         if (isVoicePanelVisible) {
                             voicePanelStatusText.text = String.format("%s %.1fs / 最长90秒", icon, sec)
-                            voicePanelStatusText.setTextColor(Color.parseColor(if (speaking) "#F87171" else "#FBBF24"))
+                            voicePanelStatusText.setTextColor(Color.parseColor(color))
                             updateVoiceVolumeBar(level)
                         }
                     }
@@ -1039,10 +1279,10 @@ class PureInputMethodService : InputMethodService() {
                 uiHandler.post {
                     updateVoiceVolumeBar(0f)
                     updateVoicePanelControls()
-                    flashStatus(err, "#F87171")
+                    flashStatus(err, currentTheme.statusDangerText)
                     if (isVoicePanelVisible) {
                         voicePanelStatusText.text = err
-                        voicePanelStatusText.setTextColor(Color.parseColor("#F87171"))
+                        voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
                     }
                 }
             }
@@ -1055,10 +1295,10 @@ class PureInputMethodService : InputMethodService() {
             }
             updateVoicePanelControls()
             statusView.text = "● 正在聆听...（可连续说长句）"
-            statusView.setTextColor(Color.parseColor("#F87171"))
+            statusView.setTextColor(Color.parseColor(currentTheme.statusDangerText))
             if (isVoicePanelVisible) {
                 voicePanelStatusText.text = "● 正在聆听... 放心说完整长句，说完点下方红色按钮"
-                voicePanelStatusText.setTextColor(Color.parseColor("#F87171"))
+                voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
             }
             if (!asrEngine.isLoaded()) {
                 voiceExecutor.execute {
@@ -1081,10 +1321,10 @@ class PureInputMethodService : InputMethodService() {
         updateVoiceVolumeBar(0f)
         updateVoicePanelControls()
         statusView.text = "● 离线识别中..."
-        statusView.setTextColor(Color.parseColor("#60A5FA"))
+        statusView.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
         if (isVoicePanelVisible) {
             voicePanelStatusText.text = "● 离线识别中（长句自动分段）..."
-            voicePanelStatusText.setTextColor(Color.parseColor("#60A5FA"))
+            voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
         }
 
         voiceExecutor.execute {
@@ -1093,10 +1333,10 @@ class PureInputMethodService : InputMethodService() {
                 uiHandler.post {
                     isTranscribing = false
                     updateVoicePanelControls()
-                    flashStatus("未检测到有效人声", "#9CA3AF")
+                    flashStatus("未检测到有效人声", currentTheme.idleHintText)
                     if (isVoicePanelVisible) {
                         voicePanelStatusText.text = "未检测到有效人声，请靠近麦克风重试"
-                        voicePanelStatusText.setTextColor(Color.parseColor("#9CA3AF"))
+                        voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.idleHintText))
                     }
                 }
                 return@execute
@@ -1114,10 +1354,10 @@ class PureInputMethodService : InputMethodService() {
                 uiHandler.post {
                     isTranscribing = false
                     updateVoicePanelControls()
-                    flashStatus(msg, "#F87171")
+                    flashStatus(msg, currentTheme.statusDangerText)
                     if (isVoicePanelVisible) {
                         voicePanelStatusText.text = msg
-                        voicePanelStatusText.setTextColor(Color.parseColor("#F87171"))
+                        voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
                     }
                 }
                 return@execute
@@ -1141,25 +1381,25 @@ class PureInputMethodService : InputMethodService() {
                     if (text.isNotEmpty() && !isSensitiveLocked) {
                         currentInputConnection?.commitText(text, 1)
                         lastCommittedWord = text.takeLast(minOf(4, text.length))
-                        flashStatus("离线语音直写完成（${text.length}字）", "#4ADE80")
+                        flashStatus("离线语音直写完成（${text.length}字）", currentTheme.statusNormalText)
                         if (isVoicePanelVisible) {
                             voicePanelStatusText.text = "✓ 已上屏（${text.length}字），可直接继续点下面说下一句"
-                            voicePanelStatusText.setTextColor(Color.parseColor("#4ADE80"))
+                            voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusNormalText))
                         }
                         refreshPredictionsAsync(lastCommittedWord)
                     } else {
-                        flashStatus("未识别出文字", "#9CA3AF")
+                        flashStatus("未识别出文字", currentTheme.idleHintText)
                         if (isVoicePanelVisible) {
                             voicePanelStatusText.text = "未识别出文字，请再试一次"
-                            voicePanelStatusText.setTextColor(Color.parseColor("#9CA3AF"))
+                            voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.idleHintText))
                         }
                     }
                 } else {
                     val err = recRes.exceptionOrNull()?.message ?: "识别失败"
-                    flashStatus(err, "#F87171")
+                    flashStatus(err, currentTheme.statusDangerText)
                     if (isVoicePanelVisible) {
                         voicePanelStatusText.text = err
-                        voicePanelStatusText.setTextColor(Color.parseColor("#F87171"))
+                        voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
                     }
                 }
                 uiHandler.removeCallbacks(idleReleaseRunnable)
@@ -1178,10 +1418,9 @@ class PureInputMethodService : InputMethodService() {
             refreshPredictionsAsync(lastCommittedWord)
             return
         }
-        // 拼音缓冲原位显示在状态栏，不改变任何视图高度 -> 彻底零闪烁
         uiHandler.removeCallbacks(statusRestoreRunnable)
         statusView.text = "拼音: $py"
-        statusView.setTextColor(Color.parseColor("#93C5FD"))
+        statusView.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
         currentInputConnection?.setComposingText(py, 1)
 
         pinyinExecutor.execute {
@@ -1191,7 +1430,7 @@ class PureInputMethodService : InputMethodService() {
                 if (composingPinyin.toString() != py) return@post
                 activePinyinCandidates = list
                 if (list.isEmpty() && !err.isNullOrEmpty()) {
-                    flashStatus("词库异常: $err", "#F87171")
+                    flashStatus("词库异常: $err", currentTheme.statusDangerText)
                 }
                 renderPinyinCandidatesInPlace(list)
             }
@@ -1323,7 +1562,7 @@ class PureInputMethodService : InputMethodService() {
         idleHintView.text = when {
             isPasswordLocked -> "安全密码模式 · 零记录直输"
             isSensitiveLocked -> "隐私熔断($sensitiveReason) · 零记录可打中文"
-            isChineseMode -> "离线中文 · 无自动纠错 · 支持全拼与简拼"
+            isChineseMode -> "听写输入法 · 无自动纠错 · 支持全拼与简拼"
             shiftState == ShiftState.CAPS_LOCK -> "英文大写固定（点 ⇪锁定 解锁）· 无自动纠错"
             else -> "英文小写固定（双击/长按 ⇧ 锁定大写）· 无自动纠错"
         }
@@ -1331,11 +1570,16 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun styleCandidateChip(chip: TextView, highlight: Boolean) {
-        val desiredTag = if (highlight) 1 else 0
+        val desiredTag = "${currentTheme.id}:${if (highlight) 1 else 0}"
         if (chip.tag == desiredTag) return
         chip.tag = desiredTag
-        chip.setTextColor(Color.parseColor(if (highlight) "#FFFFFF" else "#E5E7EB"))
-        chip.background = keyBg(if (highlight) "#1D4ED8" else "#232A38", "#3B82F6", 8)
+        val t = currentTheme
+        chip.setTextColor(Color.parseColor(if (highlight) t.candidateHighlightText else t.candidateNormalText))
+        chip.background = keyBg(
+            if (highlight) t.candidateHighlightBg else t.candidateNormalBg,
+            t.candidatePressedBg,
+            8
+        )
     }
 
     private fun resetComposing(commitRaw: Boolean) {
@@ -1365,7 +1609,6 @@ class PureInputMethodService : InputMethodService() {
 
         val now = SystemClock.uptimeMillis()
         if (isChineseMode) {
-            // 中文模式下点 Shift 切到英文单次大写，双击/长按直接锁定大写
             resetComposing(commitRaw = true)
             isChineseMode = false
             shiftState = if (now - lastShiftTapTime <= DOUBLE_TAP_MS) ShiftState.CAPS_LOCK else ShiftState.SHIFT_ONCE
@@ -1415,7 +1658,6 @@ class PureInputMethodService : InputMethodService() {
             return
         }
 
-        // 英文/符号/密码框：严格原样输出，绝不做自动纠错或自动改大小写
         val out = if (!isSymbolMode && shiftState != ShiftState.LOWER && key.length == 1) {
             key.uppercase()
         } else {
@@ -1423,7 +1665,6 @@ class PureInputMethodService : InputMethodService() {
         }
         ic.commitText(out, 1)
 
-        // 仅 SHIFT_ONCE 会打完一字回小写；CAPS_LOCK（大写固定）和 LOWER（小写固定）均保持不变
         if (!isSymbolMode && shiftState == ShiftState.SHIFT_ONCE) {
             shiftState = ShiftState.LOWER
             updateKeyboardVisuals()
@@ -1478,32 +1719,33 @@ class PureInputMethodService : InputMethodService() {
 
     private fun refreshStatusBar() {
         if (!::statusView.isInitialized) return
+        val t = currentTheme
         if (composingPinyin.isNotEmpty()) {
             statusView.text = "拼音: $composingPinyin"
-            statusView.setTextColor(Color.parseColor("#93C5FD"))
+            statusView.setTextColor(Color.parseColor(t.statusPinyinText))
             return
         }
         when {
             isPasswordLocked -> {
-                statusView.text = "● 安全熔断(密码框) 零记录"
-                statusView.setTextColor(Color.parseColor("#F87171"))
+                statusView.text = "● 安全熔断(密码框)"
+                statusView.setTextColor(Color.parseColor(t.statusDangerText))
             }
             isSensitiveLocked -> {
                 val lang = if (isChineseMode) "中" else "EN"
-                statusView.text = "● 安全熔断($sensitiveReason/$lang)"
-                statusView.setTextColor(Color.parseColor("#FB923C"))
+                statusView.text = "● 熔断($sensitiveReason/$lang)"
+                statusView.setTextColor(Color.parseColor(t.statusWarnText))
             }
             isChineseMode -> {
-                statusView.text = "● 离线中文 · 零联网"
-                statusView.setTextColor(Color.parseColor("#4ADE80"))
+                statusView.text = "● 离线中文"
+                statusView.setTextColor(Color.parseColor(t.statusNormalText))
             }
             shiftState == ShiftState.CAPS_LOCK -> {
-                statusView.text = "● 离线英文(大写固定)"
-                statusView.setTextColor(Color.parseColor("#38BDF8"))
+                statusView.text = "● 英文(大写固定)"
+                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
             }
             else -> {
-                statusView.text = "● 离线英文(小写固定)"
-                statusView.setTextColor(Color.parseColor("#4ADE80"))
+                statusView.text = "● 英文(小写固定)"
+                statusView.setTextColor(Color.parseColor(t.statusNormalText))
             }
         }
         updateVoicePanelControls()
@@ -1529,7 +1771,7 @@ class PureInputMethodService : InputMethodService() {
             minimumWidth = 0
             minHeight = dp(28)
             minimumHeight = dp(28)
-            setPadding(dp(7), 0, dp(7), 0)
+            setPadding(dp(6), 0, dp(6), 0)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 dp(28)
@@ -1549,7 +1791,7 @@ class PureInputMethodService : InputMethodService() {
             text = label
             isAllCaps = false
             textSize = if (label.length == 1) 17f else 12f
-            setTextColor(Color.parseColor("#F3F4F6"))
+            setTextColor(Color.parseColor(currentTheme.keyText))
             background = keyBg(bgHex, pressedHex, 6)
             minWidth = 0
             minimumWidth = 0

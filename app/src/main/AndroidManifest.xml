@@ -9,8 +9,10 @@
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
-        android:label="净音输入法"
+        android:icon="@mipmap/ic_launcher"
+        android:label="听写输入法"
         android:largeHeap="true"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:usesCleartextTraffic="false">
@@ -28,7 +30,7 @@
         <service
             android:name=".ime.PureInputMethodService"
             android:exported="true"
-            android:label="净音输入法"
+            android:label="听写输入法"
             android:permission="android.permission.BIND_INPUT_METHOD">
             <intent-filter>
                 <action android:name="android.view.InputMethod" />

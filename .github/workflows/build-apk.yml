@@ -1,4 +1,4 @@
-name: Build PureIME APK
+name: Build TingxieIME APK
 
 on:
   push:
@@ -23,6 +23,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+
+      - name: Verify Persistent Release Keystore
+        run: |
+          test -f app/keystore/tingxie-release.jks
+          keytool -list -keystore app/keystore/tingxie-release.jks -storepass tingxie2026 | head -n 10
 
       - name: Build Full Chinese Pinyin & 40+ Prediction SQLite DBs
         run: python3 scripts/build_dicts.py
@@ -62,12 +67,12 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build Release APK (arm64-v8a)
+      - name: Build Signed Release APK (arm64-v8a)
         run: gradle assembleRelease --no-daemon --console=plain
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: PureIME-v1.0.5-arm64-apk
+          name: TingxieIME-v1.0.6-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

@@ -11,11 +11,22 @@ android {
         applicationId = "com.local.pureime"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.0.5"
+        versionCode = 6
+        versionName = "1.0.6"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    // 固定持久签名证书：从 v1.0.6 起每次更新均可直接覆盖安装，不再需要卸载旧版
+    signingConfigs {
+        create("release") {
+            storeFile = file("keystore/tingxie-release.jks")
+            storePassword = System.getenv("KEYSTORE_PASSWORD") ?: "tingxie2026"
+            keyAlias = System.getenv("KEY_ALIAS") ?: "tingxie"
+            keyPassword = System.getenv("KEY_PASSWORD") ?: "tingxie2026"
+            storeType = "PKCS12"
         }
     }
 
@@ -26,7 +37,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 

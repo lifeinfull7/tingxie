@@ -87,10 +87,10 @@ object CryptoStore {
         }
     }
 
-    // 开关配置（严格默认关闭自动纠错与提前静音断句）
     data class ImeSettings(
         val voiceAutoStopOnSilence: Boolean = false,
-        val enableVoiceReplaceRules: Boolean = false
+        val enableVoiceReplaceRules: Boolean = false,
+        val themeId: String = "obsidian"
     )
 
     fun loadSettings(context: Context): ImeSettings {
@@ -99,7 +99,8 @@ object CryptoStore {
             val obj = JSONObject(json)
             ImeSettings(
                 voiceAutoStopOnSilence = obj.optBoolean("voiceAutoStopOnSilence", false),
-                enableVoiceReplaceRules = obj.optBoolean("enableVoiceReplaceRules", false)
+                enableVoiceReplaceRules = obj.optBoolean("enableVoiceReplaceRules", false),
+                themeId = obj.optString("themeId", "obsidian")
             )
         } catch (_: Exception) {
             ImeSettings()
@@ -110,6 +111,7 @@ object CryptoStore {
         val obj = JSONObject().apply {
             put("voiceAutoStopOnSilence", settings.voiceAutoStopOnSilence)
             put("enableVoiceReplaceRules", settings.enableVoiceReplaceRules)
+            put("themeId", settings.themeId)
         }
         encryptAndWrite(context, FILE_SETTINGS, obj.toString())
     }
