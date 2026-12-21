@@ -103,6 +103,8 @@ class PureInputMethodService : InputMethodService() {
         private const val EXPANDED_PAGE_SIZE = EXPANDED_COLS * EXPANDED_ROWS // 16/页
         private const val EXPANDED_QUERY_LIMIT = 240
         private const val DOUBLE_TAP_MS = 450L
+        private const val STANDARD_BODY_HEIGHT_DP = 212
+        private const val COMPACT_LIST_BODY_HEIGHT_DP = 224
     }
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -141,8 +143,9 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 1. 顶部清爽工具栏（左固定:四格菜单[内含定制工具栏] | 中部可自定义图标条 | 右固定:收起键盘）
+    // 1. 顶部单行固定高度 40dp 栏（已移除独立状态栏：空闲显示工具栏，打字/联想/搜表情原位切换候选条，录音/提示瞬时浮显）
     private lateinit var rootContainer: LinearLayout
+    private lateinit var topBarFrame: FrameLayout
     private lateinit var iconToolbar: LinearLayout
     private lateinit var tbMenuBtn: ImageButton
     private lateinit var tbCustomScroll: HorizontalScrollView
@@ -150,9 +153,8 @@ class PureInputMethodService : InputMethodService() {
     private val dynamicToolbarBtns = LinkedHashMap<String, ImageButton>()
     private lateinit var tbHideBtn: ImageButton
 
-    // 2. 固定高度 38dp 候选词 / 40+ 联想 / 展开分栏触发键 / 状态速览条
-    private lateinit var candidateBarFrame: FrameLayout
     private lateinit var candidateRowWrapper: LinearLayout
+    private lateinit var candBackToToolbarBtn: ImageButton
     private lateinit var candidateScroll: HorizontalScrollView
     private lateinit var candidateContainer: LinearLayout
     private lateinit var candidateExpandBtn: Button
@@ -165,11 +167,10 @@ class PureInputMethodService : InputMethodService() {
     private var isEmojiSearchMode = false
     private val emojiSearchQuery = StringBuilder()
 
-    private lateinit var idleStatusRow: LinearLayout
+    // 仅在语音录音或短暂反馈时瞬时浮显的提示层，平时隐藏（彻底消除常驻状态栏）
+    private lateinit var transientStatusRow: LinearLayout
     private lateinit var statusView: TextView
-    private lateinit var quickTransPill: Button
-    private lateinit var quickClipPill: Button
-    private lateinit var quickVoicePanelPill: Button
+    private lateinit var statusStopVoiceBtn: Button
 
     // 3. 固定高度主体区 FrameLayout
     private lateinit var bodyStack: FrameLayout
@@ -373,8 +374,8 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private val statusRestoreRunnable = Runnable {
-        if (!voiceRecorder.isActive() && !isTranscribing && !isEmojiSearchMode) {
-            refreshStatusBar()
+        if (!voiceRecorder.isActive() && !isTranscribing) {
+            hideTransientStatus()
         }
     }
 
@@ -443,19 +444,16 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 顶部清爽可自定义图标工具栏
+        // 1. 单行固定高度顶部栏（工具栏 / 候选词条 / 瞬时录音提示合一，彻底移除多余状态栏）
         buildIconToolbar()
-        rootContainer.addView(iconToolbar)
-
-        // 2. 固定高度 38dp 候选词 / 展开触发键 / 40+ 联想 / 状态速览条
         buildCandidateAndStatusBar()
-        rootContainer.addView(candidateBarFrame)
+        rootContainer.addView(topBarFrame)
 
-        // 3. 固定高度主体区 FrameLayout（所有面板等高切换，零闪烁）
+        // 2. 固定高度主体区 FrameLayout（严格锁死高度，杜绝滚动面板撑满全屏）
         bodyStack = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                dp(STANDARD_BODY_HEIGHT_DP)
             )
         }
 
@@ -579,6 +577,7 @@ class PureInputMethodService : InputMethodService() {
             isChineseMode = false
             showBodyPanel(if (isNumberField) BodyPanel.NUMPAD else BodyPanel.QWERTY)
             showIdleStatusView()
+            flashStatus("安全熔断(密码框) 零记录", currentTheme.statusDangerText)
         } else {
             if (wasForcedAsciiByPassword) {
                 isChineseMode = true
@@ -657,10 +656,10 @@ class PureInputMethodService : InputMethodService() {
         iconToolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(1), dp(2), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(38)
+            setPadding(dp(2), dp(1), dp(2), dp(1))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
 
@@ -1055,7 +1054,7 @@ class PureInputMethodService : InputMethodService() {
         toolbarCustomizeOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -1069,8 +1068,8 @@ class PureInputMethodService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(30)
-            ).apply { bottomMargin = dp(4) }
+                dp(28)
+            ).apply { bottomMargin = dp(3) }
         }
         tbCustTitle = TextView(this).apply {
             text = "定制工具栏（自由放入/移出与调序）"
@@ -1581,58 +1580,34 @@ class PureInputMethodService : InputMethodService() {
     // ==================== 5. 候选词条 / 展开触发按钮 / 状态速览条 ====================
 
     private fun buildCandidateAndStatusBar() {
-        candidateBarFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+        topBarFrame = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(38)
-            ).apply { bottomMargin = dp(4) }
+                dp(40)
+            ).apply { bottomMargin = dp(3) }
         }
 
-        idleStatusRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(2), dp(6), dp(2))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
+        // 层 1：工具栏（默认显示）
+        topBarFrame.addView(iconToolbar)
 
-        statusView = TextView(this).apply {
-            text = "● 听写中文 · 伪装护盾"
-            textSize = 11.5f
-            setTextColor(Color.parseColor(currentTheme.statusNormalText))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        quickTransPill = makeMiniPill("翻译", currentTheme.toolbarNeutralBg) {
-            openTranslatePanelWithAutoRead()
-        }
-        quickClipPill = makeMiniPill("剪贴板", currentTheme.toolbarNeutralBg) {
-            showBodyPanel(BodyPanel.CLIPBOARD)
-        }
-        quickVoicePanelPill = makeMiniPill("语音板", currentTheme.secondaryAccentBg) {
-            pendingVoiceForTranslate = false
-            openVoicePanelAndListen(autoStart = true)
-        }
-
-        idleStatusRow.addView(statusView)
-        idleStatusRow.addView(quickTransPill)
-        idleStatusRow.addView(quickClipPill)
-        idleStatusRow.addView(quickVoicePanelPill)
-
-        // 候选词横滑行 + 右侧固定“∨ 展开分栏候选”按钮
+        // 层 2：候选词 / 40+ 联想 / 表情搜索条（需要时原位覆盖顶部工具栏，零高度变化）
         candidateRowWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+        }
+
+        // 显示下文联想时左侧保留返回工具栏按钮，确保随时一键切回工具栏
+        candBackToToolbarBtn = makeFixedToolbarIconBtn(R.drawable.ic_tb_menu, "返回工具栏", dp(36)) {
+            showIdleStatusView()
+        }.apply {
+            visibility = View.GONE
         }
 
         candidateContainer = LinearLayout(this).apply {
@@ -1670,11 +1645,50 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
+        candidateRowWrapper.addView(candBackToToolbarBtn)
         candidateRowWrapper.addView(candidateScroll)
         candidateRowWrapper.addView(candidateExpandBtn)
+        topBarFrame.addView(candidateRowWrapper)
 
-        candidateBarFrame.addView(idleStatusRow)
-        candidateBarFrame.addView(candidateRowWrapper)
+        // 层 3：瞬时状态/录音进度浮层（平时隐藏，仅录音或操作反馈时短时浮现）
+        transientStatusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+            setPadding(dp(10), dp(2), dp(6), dp(2))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener {
+                if (!voiceRecorder.isActive() && !isTranscribing) {
+                    hideTransientStatus()
+                }
+            }
+        }
+
+        statusView = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setTextColor(Color.parseColor(currentTheme.statusNormalText))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        statusStopVoiceBtn = makeMiniPill("停止", "#DC2626") {
+            if (voiceRecorder.isActive()) {
+                finishVoiceAndTranscribe()
+            }
+        }.apply {
+            visibility = View.GONE
+        }
+
+        transientStatusRow.addView(statusView)
+        transientStatusRow.addView(statusStopVoiceBtn)
+        topBarFrame.addView(transientStatusRow)
     }
 
     private fun initCandidatePool() {
@@ -1758,6 +1772,17 @@ class PureInputMethodService : InputMethodService() {
     private fun showBodyPanel(panel: BodyPanel) {
         activePanel = panel
         if (!::keyboardRowsContainer.isInitialized) return
+
+        // 严格锁死主体区高度：定制工具栏与剪贴板仅略高出主键盘一点(224dp)，其余面板锁死212dp，绝不占满全屏
+        val targetBodyHeight = when (panel) {
+            BodyPanel.TOOLBAR_CUSTOMIZE, BodyPanel.CLIPBOARD -> dp(COMPACT_LIST_BODY_HEIGHT_DP)
+            else -> dp(STANDARD_BODY_HEIGHT_DP)
+        }
+        val bodyLp = bodyStack.layoutParams
+        if (bodyLp != null && bodyLp.height != targetBodyHeight) {
+            bodyLp.height = targetBodyHeight
+            bodyStack.layoutParams = bodyLp
+        }
 
         keyboardRowsContainer.visibility = if (panel == BodyPanel.QWERTY) View.VISIBLE else View.INVISIBLE
         pinyinExpandedOverlay.visibility = if (panel == BodyPanel.PINYIN_EXPANDED) View.VISIBLE else View.GONE
@@ -1894,10 +1919,10 @@ class PureInputMethodService : InputMethodService() {
             updateCursorSelectBtnStyle()
             refreshCursorPreview()
         }
-        val safeCopyBtn = makeNumpadCell("安全复制", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
+        val safeCopyBtn = makeNumpadCell("复制", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
             performSafeCopyOrCut(isCut = false)
         }
-        val safeCutBtn = makeNumpadCell("安全剪切", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
+        val safeCutBtn = makeNumpadCell("剪贴", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
             performSafeCopyOrCut(isCut = true)
             uiHandler.postDelayed({ refreshCursorPreview() }, 40L)
         }
@@ -2342,8 +2367,10 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun renderEmojiSearchBarInPlace(query: String, matches: List<EmojiEntry>) {
-        idleStatusRow.visibility = View.GONE
+        iconToolbar.visibility = View.GONE
+        transientStatusRow.visibility = View.GONE
         candidateRowWrapper.visibility = View.VISIBLE
+        candBackToToolbarBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.GONE
         candidateScroll.scrollTo(0, 0)
 
@@ -2601,7 +2628,7 @@ class PureInputMethodService : InputMethodService() {
         clipboardOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -2615,8 +2642,8 @@ class PureInputMethodService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(30)
-            ).apply { bottomMargin = dp(4) }
+                dp(28)
+            ).apply { bottomMargin = dp(3) }
         }
         clipHeaderTitle = TextView(this).apply {
             text = "🔒 内部真实剪贴板（AES加密 · 不进系统板）"
@@ -2650,8 +2677,8 @@ class PureInputMethodService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(34)
-            ).apply { bottomMargin = dp(5) }
+                dp(32)
+            ).apply { bottomMargin = dp(4) }
         }
         clipSafeCopyBtn = makeNumpadCell("安全复制", 12.5f, true, isVerticalWeighted = false, weight = 1f) {
             performSafeCopyOrCut(isCut = false)
@@ -3043,7 +3070,9 @@ class PureInputMethodService : InputMethodService() {
         if (!::rootContainer.isInitialized) return
 
         rootContainer.setBackgroundColor(Color.parseColor(theme.rootBg))
-        candidateBarFrame.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+        topBarFrame.setBackgroundColor(Color.parseColor(theme.rootBg))
+        candidateRowWrapper.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+        transientStatusRow.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
 
         for (i in 0 until CANDIDATE_POOL_SIZE) {
             val chip = candidatePool[i]
@@ -3053,14 +3082,14 @@ class PureInputMethodService : InputMethodService() {
                 styleCandidateChip(chip, highlight = hi)
             }
         }
+        if (::candBackToToolbarBtn.isInitialized) {
+            candBackToToolbarBtn.setColorFilter(Color.parseColor(theme.funcKeyText), PorterDuff.Mode.SRC_IN)
+            candBackToToolbarBtn.background = keyBg(theme.candidateBarBg, theme.funcKeyBg, 8)
+        }
         if (::candidateExpandBtn.isInitialized) {
             candidateExpandBtn.setTextColor(Color.parseColor(theme.funcKeyText))
             candidateExpandBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
         }
-
-        quickTransPill.background = roundedBg(theme.toolbarNeutralBg, 6)
-        quickClipPill.background = roundedBg(theme.toolbarNeutralBg, 6)
-        quickVoicePanelPill.background = roundedBg(theme.secondaryAccentBg, 6)
 
         if (::pinyinExpandedOverlay.isInitialized) {
             pinyinExpandedOverlay.setBackgroundColor(Color.parseColor(theme.rootBg))
@@ -3537,7 +3566,7 @@ class PureInputMethodService : InputMethodService() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -3572,15 +3601,15 @@ class PureInputMethodService : InputMethodService() {
         voiceMainActionBtn = Button(this).apply {
             text = "🎙 点此开始说话"
             isAllCaps = false
-            textSize = 17f
+            textSize = 16f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
-            background = keyBg(currentTheme.accentBg, currentTheme.accentPressedBg, 28)
+            background = keyBg(currentTheme.accentBg, currentTheme.accentPressedBg, 26)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(62)
+                dp(54)
             ).apply {
-                setMargins(dp(16), dp(2), dp(16), dp(12))
+                setMargins(dp(16), dp(2), dp(16), dp(8))
             }
             setOnClickListener {
                 if (voiceRecorder.isActive()) {
@@ -3605,6 +3634,7 @@ class PureInputMethodService : InputMethodService() {
         voiceCancelBtn = makeKeyButton("取消重录", currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 1f) {
             voiceRecorder.cancelAndWipe()
             updateVoiceVolumeBar(0f)
+            hideTransientStatus()
             updateVoicePanelControls()
             updateToolbarIconTints()
             refreshStatusBar()
@@ -3671,8 +3701,9 @@ class PureInputMethodService : InputMethodService() {
             6
         )
 
-        quickVoicePanelPill.alpha = if (isSensitiveLocked) 0.4f else 1f
-        quickVoicePanelPill.background = roundedBg(t.secondaryAccentBg, 6)
+        if (::statusStopVoiceBtn.isInitialized) {
+            statusStopVoiceBtn.visibility = if (voiceRecorder.isActive()) View.VISIBLE else View.GONE
+        }
 
         when {
             voiceRecorder.isActive() -> {
@@ -3924,11 +3955,9 @@ class PureInputMethodService : InputMethodService() {
             onProgress = { sec, level, speaking ->
                 uiHandler.post {
                     if (voiceRecorder.isActive()) {
-                        showIdleStatusView()
                         val icon = if (speaking) "● 说话中" else "● 聆听中"
                         val color = if (speaking) currentTheme.statusDangerText else currentTheme.statusWarnText
-                        statusView.text = String.format("%s %.1fs（再点麦克风停止）", icon, sec)
-                        statusView.setTextColor(Color.parseColor(color))
+                        showTransientStatus(String.format("%s %.1fs", icon, sec), color, showStopBtn = true)
                         if (activePanel == BodyPanel.VOICE_PANEL) {
                             voicePanelStatusText.text = String.format("%s %.1fs / 最长90秒", icon, sec)
                             voicePanelStatusText.setTextColor(Color.parseColor(color))
@@ -3960,11 +3989,9 @@ class PureInputMethodService : InputMethodService() {
             if (openVoiceOverlay && activePanel != BodyPanel.VOICE_PANEL) {
                 showBodyPanel(BodyPanel.VOICE_PANEL)
             }
-            showIdleStatusView()
             updateVoicePanelControls()
             updateToolbarIconTints()
-            statusView.text = "● 正在聆听...（可连续说长句）"
-            statusView.setTextColor(Color.parseColor(currentTheme.statusDangerText))
+            showTransientStatus("● 正在聆听...（可连续说长句）", currentTheme.statusDangerText, showStopBtn = true)
             if (activePanel == BodyPanel.VOICE_PANEL) {
                 voicePanelStatusText.text = "● 正在聆听... 放心说完整长句，说完点下方红色按钮"
                 voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
@@ -3990,9 +4017,7 @@ class PureInputMethodService : InputMethodService() {
         updateVoiceVolumeBar(0f)
         updateVoicePanelControls()
         updateToolbarIconTints()
-        showIdleStatusView()
-        statusView.text = "● 离线识别中..."
-        statusView.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
+        showTransientStatus("● 离线识别中...", currentTheme.statusPinyinText, showStopBtn = false)
         if (activePanel == BodyPanel.VOICE_PANEL) {
             voicePanelStatusText.text = "● 离线识别中（长句自动分段）..."
             voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
@@ -4125,8 +4150,10 @@ class PureInputMethodService : InputMethodService() {
 
     private fun renderPinyinCandidatesInPlace(list: List<PinyinCandidate>) {
         showingPinyinMode = true
-        idleStatusRow.visibility = View.GONE
+        iconToolbar.visibility = View.GONE
+        transientStatusRow.visibility = View.GONE
         candidateRowWrapper.visibility = View.VISIBLE
+        candBackToToolbarBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.VISIBLE
         candidateExpandBtn.text = if (activePanel == BodyPanel.PINYIN_EXPANDED) "∧" else "∨"
         candidateScroll.scrollTo(0, 0)
@@ -4239,8 +4266,10 @@ class PureInputMethodService : InputMethodService() {
     private fun renderPredictionsInPlace(preds: List<String>) {
         showingPinyinMode = false
         activePredictionWords = preds
-        idleStatusRow.visibility = View.GONE
+        iconToolbar.visibility = View.GONE
+        transientStatusRow.visibility = View.GONE
         candidateRowWrapper.visibility = View.VISIBLE
+        candBackToToolbarBtn.visibility = View.VISIBLE
         candidateExpandBtn.visibility = View.GONE
         candidateScroll.scrollTo(0, 0)
 
@@ -4259,14 +4288,19 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun showIdleStatusView() {
-        if (!::idleStatusRow.isInitialized || isEmojiSearchMode) return
+        if (!::iconToolbar.isInitialized || isEmojiSearchMode) return
         showingPinyinMode = false
         activePinyinCandidates = emptyList()
         activePredictionWords = emptyList()
         candidateRowWrapper.visibility = View.GONE
+        candBackToToolbarBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.GONE
-        idleStatusRow.visibility = View.VISIBLE
-        refreshStatusBar()
+        if (!voiceRecorder.isActive() && !isTranscribing) {
+            transientStatusRow.visibility = View.GONE
+            iconToolbar.visibility = View.VISIBLE
+        }
+        updateToolbarIconTints()
+        updateVoicePanelControls()
     }
 
     private fun styleCandidateChip(chip: TextView, highlight: Boolean) {
@@ -4430,70 +4464,42 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    private fun refreshStatusBar() {
-        if (!::statusView.isInitialized) return
-        val t = currentTheme
-        val guardTag = if (decoyClipboardGuard) "·伪装护盾" else ""
-        val tradTag = if (isTraditionalInput) "(繁)" else ""
-        when {
-            isPasswordLocked -> {
-                statusView.text = "● 安全熔断(密码框) 零记录"
-                statusView.setTextColor(Color.parseColor(t.statusDangerText))
-            }
-            isSensitiveLocked -> {
-                val lang = if (isChineseMode) "中" else "EN"
-                statusView.text = "● 熔断($sensitiveReason/$lang)"
-                statusView.setTextColor(Color.parseColor(t.statusWarnText))
-            }
-            activePanel == BodyPanel.MORE_TOOLS -> {
-                statusView.text = "● 功能中心(4×3宫格 · 含定制工具栏)"
-                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
-            }
-            activePanel == BodyPanel.TOOLBAR_CUSTOMIZE -> {
-                statusView.text = "● 定制工具栏(当前${enabledToolbarIds.size}个图标)"
-                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
-            }
-            activePanel == BodyPanel.CURSOR_EDIT -> {
-                statusView.text = "● 精准光标(四向/按词/首尾/安全粘贴)"
-                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
-            }
-            activePanel == BodyPanel.NUMPAD -> {
-                statusView.text = "● 数字九宫格$guardTag"
-                statusView.setTextColor(Color.parseColor(t.statusNormalText))
-            }
-            activePanel == BodyPanel.TRANSLATE -> {
-                statusView.text = "● 离线翻译(${transSrcLang.label}→${transDstLang.label})"
-                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
-            }
-            activePanel == BodyPanel.CLIPBOARD -> {
-                statusView.text = "● 内部加密真实剪贴板"
-                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
-            }
-            isChineseMode -> {
-                statusView.text = "● 听写中文$tradTag$guardTag"
-                statusView.setTextColor(Color.parseColor(t.statusNormalText))
-            }
-            shiftState == ShiftState.CAPS_LOCK -> {
-                statusView.text = "● 英文(大写固定)$guardTag"
-                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
-            }
-            else -> {
-                statusView.text = "● 英文(小写固定)$guardTag"
-                statusView.setTextColor(Color.parseColor(t.statusNormalText))
-            }
+    private fun showTransientStatus(msg: String, colorHex: String, showStopBtn: Boolean) {
+        if (!::transientStatusRow.isInitialized) return
+        statusView.text = msg
+        statusView.setTextColor(Color.parseColor(colorHex))
+        statusStopVoiceBtn.visibility = if (showStopBtn) View.VISIBLE else View.GONE
+        iconToolbar.visibility = View.GONE
+        candidateRowWrapper.visibility = View.GONE
+        transientStatusRow.visibility = View.VISIBLE
+    }
+
+    private fun hideTransientStatus() {
+        if (!::transientStatusRow.isInitialized) return
+        transientStatusRow.visibility = View.GONE
+        statusStopVoiceBtn.visibility = View.GONE
+        val hasCandidates = isEmojiSearchMode || composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()
+        if (hasCandidates) {
+            iconToolbar.visibility = View.GONE
+            candidateRowWrapper.visibility = View.VISIBLE
+        } else {
+            candidateRowWrapper.visibility = View.GONE
+            iconToolbar.visibility = View.VISIBLE
         }
+        updateToolbarIconTints()
+    }
+
+    private fun refreshStatusBar() {
+        if (!::iconToolbar.isInitialized) return
+        updateToolbarIconTints()
         updateVoicePanelControls()
     }
 
     private fun flashStatus(msg: String, colorHex: String) {
-        if (isEmojiSearchMode) return
+        if (isEmojiSearchMode || !::transientStatusRow.isInitialized) return
         uiHandler.removeCallbacks(statusRestoreRunnable)
-        if (activePanel != BodyPanel.PINYIN_EXPANDED) {
-            showIdleStatusView()
-        }
-        statusView.text = "● $msg"
-        statusView.setTextColor(Color.parseColor(colorHex))
-        uiHandler.postDelayed(statusRestoreRunnable, 1900L)
+        showTransientStatus("● $msg", colorHex, showStopBtn = voiceRecorder.isActive())
+        uiHandler.postDelayed(statusRestoreRunnable, 1600L)
     }
 
     // ==================== 21. UI 工厂方法 ====================
