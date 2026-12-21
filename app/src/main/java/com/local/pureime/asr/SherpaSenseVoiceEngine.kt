@@ -12,9 +12,12 @@ class SherpaSenseVoiceEngine(private val context: Context) {
 
     companion object {
         private const val SR = VoiceRecorder.SAMPLE_RATE
-        private const val MAX_SINGLE_CHUNK_SAMPLES = SR * 18
-        private const val MIN_SPLIT_OFFSET = SR * 11
-        private const val MAX_SPLIT_OFFSET = SR * 19
+        // SenseVoice 有效窗口达 25~28 秒：提升单段窗口至 24 秒，减少不必要的切分误识
+        private const val MAX_SINGLE_CHUNK_SAMPLES = SR * 24
+        private const val MIN_SPLIT_OFFSET = SR * 14
+        private const val MAX_SPLIT_OFFSET = SR * 25
+        private const val CHUNK_ZERO_PAD = SR / 4 // 每段首尾补 250ms 零静音
+        private const val CHUNK_FADE = 320        // 20ms 平滑淡入淡出
     }
 
     private var recognizerObj: Any? = null
@@ -24,6 +27,9 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     private var releaseMethod: Method? = null
 
     private val tagRegex = Regex("<\\|[^|]+\\|>")
+    private val cjkSpaceRegex = Regex("([\\u4e00-\\u9fff])\\s+([\\u4e00-\\u9fff])")
+    private val dupPunctRegex = Regex("([，。！？；：,.!?;:])\\1+")
+    private val leadingPunctRegex = Regex("^[，。、；：,.!?;:\\s]+")
 
     fun isModelBundled(): Boolean {
         return OfflineAssetExtractor.assetExists(context, "asr/model.int8.onnx") &&
@@ -97,6 +103,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     @Synchronized
     fun transcribe(
         samples: FloatArray,
+        toSimplifiedNormalizer: ((String) -> String)? = null,
         onChunkProgress: ((current: Int, total: Int) -> Unit)? = null
     ): Result<String> {
         if (samples.isEmpty()) return Result.success("")
@@ -114,10 +121,24 @@ class SherpaSenseVoiceEngine(private val context: Context) {
                 val part = decodeSingleChunk(rec, chunk)
                 chunk.fill(0f)
                 if (part.isNotEmpty()) {
-                    merged.append(part)
+                    if (merged.isNotEmpty()) {
+                        val lastCh = merged[merged.length - 1]
+                        val firstCh = part[0]
+                        // 拼接分段时避免相邻重复标点，且中文段间不塞多余空格
+                        if (isPunct(lastCh) && isPunct(firstCh)) {
+                            merged.append(part.substring(1))
+                        } else if (lastCh in 'a'..'z' || lastCh in 'A'..'Z') {
+                            if (firstCh in 'a'..'z' || firstCh in 'A'..'Z') merged.append(' ')
+                            merged.append(part)
+                        } else {
+                            merged.append(part)
+                        }
+                    } else {
+                        merged.append(part)
+                    }
                 }
             }
-            val finalText = postProcessText(merged.toString())
+            val finalText = postProcessText(merged.toString(), toSimplifiedNormalizer)
             Result.success(finalText)
         } catch (e: Throwable) {
             val root = e.cause ?: e
@@ -166,7 +187,7 @@ class SherpaSenseVoiceEngine(private val context: Context) {
         while (start < samples.size) {
             val remain = samples.size - start
             if (remain <= MAX_SINGLE_CHUNK_SAMPLES) {
-                list.add(samples.copyOfRange(start, samples.size))
+                list.add(padChunkWithFade(samples.copyOfRange(start, samples.size)))
                 break
             }
             val searchStart = start + MIN_SPLIT_OFFSET
@@ -191,10 +212,23 @@ class SherpaSenseVoiceEngine(private val context: Context) {
             if (bestCut <= start + SR) {
                 bestCut = minOf(samples.size, start + MAX_SINGLE_CHUNK_SAMPLES)
             }
-            list.add(samples.copyOfRange(start, bestCut))
+            list.add(padChunkWithFade(samples.copyOfRange(start, bestCut)))
             start = bestCut
         }
         return list
+    }
+
+    private fun padChunkWithFade(chunk: FloatArray): FloatArray {
+        val fade = minOf(CHUNK_FADE, chunk.size / 4)
+        for (i in 0 until fade) {
+            val k = i.toFloat() / fade
+            chunk[i] *= k
+            chunk[chunk.size - 1 - i] *= k
+        }
+        val out = FloatArray(CHUNK_ZERO_PAD + chunk.size + CHUNK_ZERO_PAD)
+        System.arraycopy(chunk, 0, out, CHUNK_ZERO_PAD, chunk.size)
+        chunk.fill(0f)
+        return out
     }
 
     @Synchronized
@@ -207,9 +241,32 @@ class SherpaSenseVoiceEngine(private val context: Context) {
         recognizerObj = null
     }
 
-    private fun postProcessText(raw: String): String {
+    /**
+     * 精准普通话识别文本规整（消除 SenseVoice INT8 常见 ~2% 格式/杂字误差）：
+     * 1. 清除残留标签、句首误出标点与连续重复标点
+     * 2. 清除相邻汉字之间的误出空格（保留英文单词间空格）
+     * 3. 紧邻汉字的半角标点转全角（保护小数点 3.14 等数字格式）
+     * 4. 简体模式下消除模型偶发混出的繁体字（如 這/麼/為/說/點）
+     */
+    private fun postProcessText(raw: String, toSimplifiedNormalizer: ((String) -> String)?): String {
         var text = tagRegex.replace(raw, "").trim()
         if (text.isEmpty()) return ""
+
+        // 连续两次清除相邻汉字间的误出空格（处理如 "今 天 天 气"）
+        text = cjkSpaceRegex.replace(text, "$1$2")
+        text = cjkSpaceRegex.replace(text, "$1$2")
+
+        // 紧邻中文的半角标点规整为中文全角标点
+        text = normalizeCjkPunctuation(text)
+        text = dupPunctRegex.replace(text, "$1")
+        text = leadingPunctRegex.replace(text, "").trim()
+
+        // 简体模式下通过本地 OpenCC 消除偶发混出的繁体字
+        if (toSimplifiedNormalizer != null && text.isNotEmpty()) {
+            text = toSimplifiedNormalizer(text)
+        }
+
+        // 若用户主动在设置中开启了自定义语音替换表，再应用替换
         val replaces = CryptoStore.loadVoiceReplacePairs(context)
         for ((from, to) in replaces) {
             if (text.contains(from)) {
@@ -217,6 +274,39 @@ class SherpaSenseVoiceEngine(private val context: Context) {
             }
         }
         return text
+    }
+
+    private fun normalizeCjkPunctuation(input: String): String {
+        val sb = StringBuilder(input.length)
+        val n = input.length
+        for (i in 0 until n) {
+            val ch = input[i]
+            val prev = if (i > 0) input[i - 1] else '\u0000'
+            val next = if (i + 1 < n) input[i + 1] else '\u0000'
+            val nearCjk = isCjk(prev) || isCjk(next)
+            val mapped = if (nearCjk) {
+                when (ch) {
+                    ',' -> '，'
+                    '?' -> '？'
+                    '!' -> '！'
+                    ';' -> '；'
+                    ':' -> '：'
+                    '.' -> if (prev in '0'..'9' && next in '0'..'9') '.' else '。'
+                    else -> ch
+                }
+            } else {
+                ch
+            }
+            sb.append(mapped)
+        }
+        return sb.toString()
+    }
+
+    private fun isCjk(ch: Char): Boolean = ch in '\u4e00'..'\u9fff'
+
+    private fun isPunct(ch: Char): Boolean {
+        return ch == '，' || ch == '。' || ch == '！' || ch == '？' || ch == '；' || ch == '：' ||
+            ch == ',' || ch == '.' || ch == '!' || ch == '?' || ch == ';' || ch == ':'
     }
 
     private fun readResultText(resultObj: Any): String {

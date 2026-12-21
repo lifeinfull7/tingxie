@@ -21,9 +21,9 @@ TMP_REPO = os.environ.get("RIME_ICE_DIR", "/tmp/rime-ice")
 CJK_RE = re.compile(r"^[\u4e00-\u9fff]+$")
 
 # 精简聚焦现代日常高频词，杜绝冷门噪声挤占候选栏
-MAX_PINYIN_ENTRIES = 135000
+MAX_PINYIN_ENTRIES = 260000
 MAX_PREDICT_PER_PREV = 48
-MAX_PREDICT_TOTAL = 480000
+MAX_PREDICT_TOTAL = 620000
 
 # 清理与“日常生活打字用词”无关的机构/化学/药剂/古官职/行政生僻后缀正则
 NON_DAILY_RE = re.compile(
@@ -132,6 +132,11 @@ CHAT_HIGH_FREQ_BOOST = [
     ("倒垃圾", "dao la ji"), ("垃圾", "la ji"), ("收拾", "shou shi"), ("整理", "zheng li"),
     ("开空调", "kai kong tiao"), ("空调", "kong tiao"), ("关灯", "guan deng"), ("开灯", "kai deng"),
     ("锁门", "suo men"), ("带钥匙", "dai yao shi"), ("钥匙", "yao shi"), ("门禁卡", "men jin ka"),
+    ("打字", "da zi"), ("输入法", "shu ru fa"), ("语音", "yu yin"), ("识别", "shi bie"),
+    ("语音识别", "yu yin shi bie"), ("文字", "wen zi"), ("词语", "ci yu"), ("表情", "biao qing"),
+    ("剪贴板", "jian tie ban"), ("翻译", "fan yi"), ("光标", "guang biao"), ("搜索", "sou suo"),
+    ("电子", "dian zi"), ("地址", "di zhi"), ("独自", "du zi"), ("肚子", "du zi"),
+    ("点子", "dian zi"), ("段子", "duan zi"), ("袋子", "dai zi"), ("大字", "da zi"),
     ("手机", "shou ji"), ("电脑", "dian nao"), ("微信", "wei xin"), ("充电", "chong dian"),
     ("充电器", "chong dian qi"), ("充电宝", "chong dian bao"), ("没电了", "mei dian le"),
     ("充会电", "chong hui dian"), ("信号不好", "xin hao bu hao"), ("断网了", "duan wang le"),
@@ -416,19 +421,20 @@ def parse_all_dicts():
     standard_chars = set()
     words_map = {}
 
-    def add_word(word, tokens, freq, max_len=4):
+    def add_word(word, tokens, freq, max_len=6):
         if not word or not tokens:
             return
         if not CJK_RE.match(word) or len(word) > max_len:
             return
         full_py = "".join(tokens)
         initials = "".join(t[0] for t in tokens)
-        if not full_py or not initials:
+        py_spaced = " ".join(tokens)
+        if not full_py or not initials or not py_spaced:
             return
         key = (word, full_py)
         prev = words_map.get(key)
-        if prev is None or freq > prev[1]:
-            words_map[key] = (initials, freq)
+        if prev is None or freq > prev[2]:
+            words_map[key] = (initials, py_spaced, freq)
 
     # 1. 仅加载《通用规范汉字表》8105 标准常用字（清理 41448 生僻/古籍字）
     single_8105 = os.path.join(cn_dir, "8105.dict.yaml")
@@ -459,22 +465,24 @@ def parse_all_dicts():
     phrase_freq_all = collections.defaultdict(int)
     filtered_out_count = 0
 
-    # 2. 仅加载现代核心词库 (base.dict.yaml) 与高频日常口语词 (tencent.dict.yaml)，
-    #    跳过百科冷门词库 ext.dict.yaml 和杂项 others.dict.yaml
+    # 2. 全面收录现代日常词汇：base 全量现代词 + tencent 现代口语高频词 + ext 经过滤的日常扩展词
+    #    同时继续剔除 41448 古籍生僻字、公司机构后缀、化学药剂名与古代官职，确保日常词语全覆盖且不杂乱
     daily_sources = [
-        (os.path.join(cn_dir, "base.dict.yaml"), False),
-        (os.path.join(cn_dir, "tencent.dict.yaml"), True),
+        (os.path.join(cn_dir, "base.dict.yaml"), "base"),
+        (os.path.join(cn_dir, "ext.dict.yaml"), "ext"),
+        (os.path.join(cn_dir, "tencent.dict.yaml"), "tencent"),
     ]
 
-    for path, is_tencent in daily_sources:
+    for path, source_kind in daily_sources:
         if not os.path.exists(path):
             continue
         bname = os.path.basename(path)
-        print(f"[build_dicts] Parsing daily-filtered dict: {bname}")
+        print(f"[build_dicts] Parsing daily-balanced dict: {bname}")
         for line in iter_dict_yaml(path):
             parts = line.split("\t")
             word = parts[0].strip()
-            if len(word) < 2 or len(word) > 4:
+            max_wlen = 6 if source_kind == "base" else 5
+            if len(word) < 2 or len(word) > max_wlen:
                 filtered_out_count += 1
                 continue
             if not is_daily_clean_word(word, standard_chars):
@@ -482,7 +490,7 @@ def parse_all_dicts():
                 continue
 
             tokens = None
-            freq = 100
+            freq = 120
 
             if len(parts) >= 3:
                 cand_tokens = normalize_pinyin_tokens(parts[1])
@@ -498,16 +506,25 @@ def parse_all_dicts():
                     cand_tokens = normalize_pinyin_tokens(col2)
                     if len(cand_tokens) == len(word):
                         tokens = cand_tokens
-                        freq = 260
+                        freq = 280
 
-            # 过滤低频生僻词：tencent 仅保留高频日常 2~4 字词，base 清理极低频冷门长词
-            if is_tencent:
-                min_f = 600 if len(word) <= 3 else 1500
+            # 平衡过滤阈值：保留全部常用日常词（不再误删 100~500 频次的现代口语词），仅筛除极冷门噪声
+            if source_kind == "tencent":
+                min_f = 100 if len(word) <= 3 else (250 if len(word) == 4 else 800)
+                if freq < min_f:
+                    filtered_out_count += 1
+                    continue
+                # 给 tencent 现代口语 2~3 字词保底基础权重
+                if len(word) <= 3:
+                    freq = max(freq, 220)
+            elif source_kind == "ext":
+                min_f = 80 if len(word) <= 3 else 200
                 if freq < min_f:
                     filtered_out_count += 1
                     continue
             else:
-                if len(word) == 4 and freq < 80:
+                # base.dict.yaml 是现代汉语最核心词库，全部 2~4 字词保留，仅轻滤 5~6 字低频长词
+                if len(word) >= 5 and freq < 50:
                     filtered_out_count += 1
                     continue
 
@@ -533,7 +550,7 @@ def parse_all_dicts():
                     existing_word_py[word] = tokens
 
             if tokens is not None:
-                add_word(word, tokens, freq, max_len=4)
+                add_word(word, tokens, freq, max_len=6)
 
     # 3. 注入大幅扩充的现代日常生活打字用词与口语短句（允许 2~7 字日常表达）
     for rank_idx, (w, py_str) in enumerate(CHAT_HIGH_FREQ_BOOST):
@@ -573,13 +590,13 @@ def write_pinyin_db(words_map):
 
     singles = []
     multis = []
-    for (word, full_py), (initials, freq) in words_map.items():
+    for (word, full_py), (initials, py_spaced, freq) in words_map.items():
         if len(word) == 1:
-            singles.append((word, full_py, initials, freq))
+            singles.append((word, full_py, initials, py_spaced, freq))
         else:
-            multis.append((word, full_py, initials, freq))
+            multis.append((word, full_py, initials, py_spaced, freq))
 
-    multis.sort(key=lambda x: x[3], reverse=True)
+    multis.sort(key=lambda x: x[4], reverse=True)
     budget = max(0, MAX_PINYIN_ENTRIES - len(singles))
     selected = singles + multis[:budget]
 
@@ -593,11 +610,12 @@ def write_pinyin_db(words_map):
             word TEXT NOT NULL,
             full_py TEXT NOT NULL,
             initials TEXT NOT NULL,
+            py_spaced TEXT NOT NULL,
             freq INTEGER NOT NULL
         )
     """)
     cur.executemany(
-        "INSERT INTO words (word, full_py, initials, freq) VALUES (?, ?, ?, ?)",
+        "INSERT INTO words (word, full_py, initials, py_spaced, freq) VALUES (?, ?, ?, ?, ?)",
         selected,
     )
     cur.execute("CREATE INDEX idx_full_py ON words(full_py, freq DESC)")

@@ -5183,7 +5183,12 @@ class PureInputMethodService : InputMethodService() {
                 return@execute
             }
 
-            val recRes = asrEngine.transcribe(samples) { cur, total ->
+            val simplifiedNorm: ((String) -> String)? = if (!isTraditionalInput) {
+                { s -> translator.convertSimplifiedTraditional(s, toTraditional = false) }
+            } else {
+                null
+            }
+            val recRes = asrEngine.transcribe(samples, toSimplifiedNormalizer = simplifiedNorm) { cur, total ->
                 uiHandler.post {
                     val progressMsg = "离线长句识别中 ($cur/$total)..."
                     statusView.text = "● $progressMsg"

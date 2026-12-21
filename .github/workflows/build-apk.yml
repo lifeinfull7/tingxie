@@ -41,7 +41,9 @@ jobs:
           import sqlite3
           p = sqlite3.connect("app/src/main/assets/pinyin.db")
           cnt = p.execute("SELECT COUNT(*) FROM words").fetchone()[0]
-          assert cnt > 30000, f"pinyin.db too small: {cnt}"
+          assert cnt > 80000, f"pinyin.db too small: {cnt}"
+          dazi = p.execute("SELECT word, py_spaced FROM words WHERE initials='dz' AND py_spaced='da zi'").fetchall()
+          assert any(r[0] == "打字" for r in dazi), f"Missing 打字 with py_spaced: {dazi}"
 
           b = sqlite3.connect("app/src/main/assets/predict.db")
           bcnt = b.execute("SELECT COUNT(*) FROM bigrams").fetchone()[0]
@@ -85,6 +87,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TingxieIME-v1.0.16-arm64-apk
+          name: TingxieIME-v1.0.17-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
