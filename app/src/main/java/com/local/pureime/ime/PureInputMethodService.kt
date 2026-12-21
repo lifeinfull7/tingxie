@@ -18,7 +18,6 @@ import android.os.SystemClock
 import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -49,6 +48,7 @@ import com.local.pureime.translate.OfflineTranslator
 import com.local.pureime.translate.TransLang
 import com.local.pureime.ui.KeyboardTheme
 import com.local.pureime.ui.MainActivity
+import com.local.pureime.ui.ToolbarCatalog
 import java.util.concurrent.Executors
 
 class PureInputMethodService : InputMethodService() {
@@ -64,6 +64,7 @@ class PureInputMethodService : InputMethodService() {
         NUMPAD,
         SYMBOL,
         MORE_TOOLS,
+        TOOLBAR_CUSTOMIZE,
         EMOJI,
         CURSOR_EDIT,
         CLIPBOARD,
@@ -71,6 +72,10 @@ class PureInputMethodService : InputMethodService() {
         SKIN,
         PRIVATE_PHRASES,
         VOICE_PANEL
+    }
+
+    private enum class CursorAction {
+        NONE, LEFT, RIGHT, UP, DOWN, WORD_LEFT, WORD_RIGHT
     }
 
     companion object {
@@ -93,6 +98,7 @@ class PureInputMethodService : InputMethodService() {
 
     private var currentTheme: KeyboardTheme = KeyboardTheme.ALL[0]
     private var activePanel: BodyPanel = BodyPanel.QWERTY
+    private var enabledToolbarIds: List<String> = ToolbarCatalog.DEFAULT_IDS
 
     // 系统剪贴板虚假读取保护监听器
     private var clipboardManager: ClipboardManager? = null
@@ -112,14 +118,14 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 1. 顶部 6 图标经典工具栏
+    // 1. 顶部自定义图标工具栏（左固定:功能中心 | 中部可自定义图标条 | 右固定:自定义＋ & 收起键盘）
     private lateinit var rootContainer: LinearLayout
     private lateinit var iconToolbar: LinearLayout
     private lateinit var tbMenuBtn: ImageButton
-    private lateinit var tbKeyboardBtn: ImageButton
-    private lateinit var tbEmojiBtn: ImageButton
-    private lateinit var tbCursorBtn: ImageButton
-    private lateinit var tbMicBtn: ImageButton
+    private lateinit var tbCustomScroll: HorizontalScrollView
+    private lateinit var tbCustomStrip: LinearLayout
+    private val dynamicToolbarBtns = LinkedHashMap<String, ImageButton>()
+    private lateinit var tbCustomizeBtn: ImageButton
     private lateinit var tbHideBtn: ImageButton
 
     // 2. 固定高度 38dp 候选词 / 40+ 联想 / 表情搜索结果 / 状态速览条
@@ -132,7 +138,6 @@ class PureInputMethodService : InputMethodService() {
     private var activeEmojiSearchResults: List<EmojiEntry> = emptyList()
     private var showingPinyinMode = false
 
-    // 表情搜索模式状态（复用固定高度候选栏，零闪烁）
     private var isEmojiSearchMode = false
     private val emojiSearchQuery = StringBuilder()
 
@@ -164,10 +169,18 @@ class PureInputMethodService : InputMethodService() {
     // 功能中心面板
     private lateinit var moreToolsOverlay: LinearLayout
     private lateinit var moreToolsTitle: TextView
+    private lateinit var moreToolsCustomBtn: Button
     private lateinit var moreToolsBackBtn: Button
     private val moreToolsTileBtns = ArrayList<Button>()
 
-    // 全量表情符号 + 搜索 + 分类面板（复刻参考截图风格）
+    // 自定义工具栏编辑面板（点击工具栏专用“＋”图标进入，自由增删与排序）
+    private lateinit var toolbarCustomizeOverlay: LinearLayout
+    private lateinit var tbCustTitle: TextView
+    private lateinit var tbCustResetBtn: Button
+    private lateinit var tbCustDoneBtn: Button
+    private lateinit var tbCustListContainer: LinearLayout
+
+    // 全量表情符号 + 搜索 + 分类面板
     private lateinit var emojiPanelOverlay: LinearLayout
     private lateinit var emojiTopBackBtn: Button
     private lateinit var emojiSearchTriggerBtn: Button
@@ -212,12 +225,18 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var clipListContainer: LinearLayout
     private var cachedVaultClips: List<VaultClipItem> = emptyList()
 
-    // 光标与文本编辑面板 (<I>)
+    // 升级版精准光标编辑面板（上下左右 + 按词移动 + 文首文尾 + 选字开关 + 精确定位触控滑轨）
     private lateinit var cursorEditOverlay: LinearLayout
-    private lateinit var cursorTitle: TextView
-    private val cursorActionBtns = ArrayList<Button>()
+    private lateinit var cursorPreviewText: TextView
+    private lateinit var cursorSelectToggleBtn: Button
+    private val cursorPrimaryBtns = ArrayList<Button>()
+    private val cursorFuncBtns = ArrayList<Button>()
     private lateinit var cursorBackBtn: Button
     private lateinit var cursorDelBtn: Button
+    private lateinit var cursorTrackpadView: TextView
+    private var isCursorSelectMode = false
+    private var trackpadLastX = 0f
+    private var trackpadCarryPx = 0f
 
     // 7 色皮肤面板
     private lateinit var skinPanelOverlay: LinearLayout
@@ -276,6 +295,7 @@ class PureInputMethodService : InputMethodService() {
             if (!isDeleteHeld) return
             deleteRepeatCount++
             performDeleteTick(repeatCount = deleteRepeatCount, refreshPredictAfter = false)
+            if (activePanel == BodyPanel.CURSOR_EDIT) refreshCursorPreview()
             val nextDelay = when {
                 deleteRepeatCount < 10 -> 68L
                 deleteRepeatCount < 30 -> 38L
@@ -285,13 +305,18 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 光标左右移动长按连发
-    private var repeatNavKeyCode = 0
-    private val navRepeatRunnable = object : Runnable {
+    // 光标四向/按词长按连续移动
+    private var repeatCursorAction: CursorAction = CursorAction.NONE
+    private val cursorRepeatRunnable = object : Runnable {
         override fun run() {
-            if (repeatNavKeyCode == 0) return
-            sendDownUpKeyEvents(repeatNavKeyCode)
-            uiHandler.postDelayed(this, 65L)
+            if (repeatCursorAction == CursorAction.NONE) return
+            executeCursorAction(repeatCursorAction)
+            val delay = when (repeatCursorAction) {
+                CursorAction.WORD_LEFT, CursorAction.WORD_RIGHT -> 130L
+                CursorAction.UP, CursorAction.DOWN -> 105L
+                else -> 65L
+            }
+            uiHandler.postDelayed(this, delay)
         }
     }
 
@@ -335,6 +360,7 @@ class PureInputMethodService : InputMethodService() {
         currentTheme = KeyboardTheme.byId(settings.themeId)
         transSrcLang = TransLang.byCode(settings.transSrcLang)
         transDstLang = TransLang.byCode(settings.transDstLang)
+        enabledToolbarIds = ToolbarCatalog.sanitize(settings.toolbarIds)
 
         clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         try {
@@ -359,6 +385,7 @@ class PureInputMethodService : InputMethodService() {
         decoyClipboardGuard = settings.decoyClipboardGuard
         transSrcLang = TransLang.byCode(settings.transSrcLang)
         transDstLang = TransLang.byCode(settings.transDstLang)
+        enabledToolbarIds = ToolbarCatalog.sanitize(settings.toolbarIds)
 
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -370,7 +397,7 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 顶部 6 图标经典工具栏
+        // 1. 顶部可自定义图标工具栏
         buildIconToolbar()
         rootContainer.addView(iconToolbar)
 
@@ -405,6 +432,9 @@ class PureInputMethodService : InputMethodService() {
         buildMoreToolsOverlay()
         bodyStack.addView(moreToolsOverlay)
 
+        buildToolbarCustomizeOverlay()
+        bodyStack.addView(toolbarCustomizeOverlay)
+
         buildEmojiPanelOverlay()
         bodyStack.addView(emojiPanelOverlay)
 
@@ -437,17 +467,21 @@ class PureInputMethodService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         stopDeleteRepeat()
-        stopNavRepeat()
+        stopCursorRepeat()
 
         val settings = CryptoStore.loadSettings(this)
         voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
         decoyClipboardGuard = settings.decoyClipboardGuard
         val desiredTheme = KeyboardTheme.byId(settings.themeId)
+        val desiredToolbar = ToolbarCatalog.sanitize(settings.toolbarIds)
+        if (::tbCustomStrip.isInitialized && desiredToolbar != enabledToolbarIds) {
+            enabledToolbarIds = desiredToolbar
+            rebuildDynamicToolbarIcons()
+        }
         if (::rootContainer.isInitialized && desiredTheme.id != currentTheme.id) {
             applyThemeInPlace(desiredTheme)
         }
 
-        // 每次呼出键盘时自动巡检系统剪贴板：若外部刚复制过真实文本，立即吸入加密库并写回无意义占位符
         if (decoyClipboardGuard) {
             auxExecutor.execute {
                 val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(applicationContext)
@@ -460,11 +494,14 @@ class PureInputMethodService : InputMethodService() {
         }
 
         if (restarting && ::keyboardRowsContainer.isInitialized) {
+            if (activePanel == BodyPanel.CURSOR_EDIT) refreshCursorPreview()
             return
         }
 
         exitEmojiSearchMode(showIdle = false)
         pendingVoiceForTranslate = false
+        isCursorSelectMode = false
+        CursorController.resetAnchor()
 
         cachedBlacklist = CryptoStore.loadBlacklist(this)
         val result = SensitiveDetector.evaluate(info, cachedBlacklist)
@@ -508,13 +545,29 @@ class PureInputMethodService : InputMethodService() {
         refreshStatusBar()
     }
 
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (activePanel == BodyPanel.CURSOR_EDIT) {
+            refreshCursorPreview()
+        }
+    }
+
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         stopDeleteRepeat()
-        stopNavRepeat()
+        stopCursorRepeat()
         voiceRecorder.cancelAndWipe()
         exitEmojiSearchMode(showIdle = false)
         resetComposing(commitRaw = false)
+        isCursorSelectMode = false
+        CursorController.resetAnchor()
         showBodyPanel(BodyPanel.QWERTY)
         showIdleStatusView()
         uiHandler.removeCallbacks(idleReleaseRunnable)
@@ -527,7 +580,7 @@ class PureInputMethodService : InputMethodService() {
         } catch (_: Exception) {
         }
         stopDeleteRepeat()
-        stopNavRepeat()
+        stopCursorRepeat()
         voiceRecorder.cancelAndWipe()
         uiHandler.removeCallbacksAndMessages(null)
         pinyinExecutor.execute { pinyinEngine.close() }
@@ -543,7 +596,7 @@ class PureInputMethodService : InputMethodService() {
         super.onDestroy()
     }
 
-    // ==================== 1. 顶部 6 图标经典工具栏 ====================
+    // ==================== 1. 顶部可自定义图标工具栏（支持翻译、剪贴板与自由增删排序） ====================
 
     private fun buildIconToolbar() {
         iconToolbar = LinearLayout(this).apply {
@@ -556,7 +609,8 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        tbMenuBtn = makeToolbarIconBtn(R.drawable.ic_tb_menu, "功能中心") {
+        // 固定左侧：四格功能中心
+        tbMenuBtn = makeFixedToolbarIconBtn(R.drawable.ic_tb_menu, "功能中心", dp(38)) {
             exitEmojiSearchMode(showIdle = false)
             if (activePanel == BodyPanel.MORE_TOOLS) {
                 showBodyPanel(BodyPanel.QWERTY)
@@ -565,71 +619,186 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
-        tbKeyboardBtn = makeToolbarIconBtn(R.drawable.ic_tb_keyboard, "切换数字或主键盘") {
-            if (!isEmojiSearchMode) resetComposing(commitRaw = true)
-            if (activePanel == BodyPanel.QWERTY) {
-                showBodyPanel(BodyPanel.NUMPAD)
-            } else {
-                showBodyPanel(BodyPanel.QWERTY)
-            }
+        // 中部可自定义工具条（<=6 个图标自适应均分占满，>6 个图标平滑横滑）
+        tbCustomStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(36)
+            )
+        }
+        tbCustomScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f)
+            addView(tbCustomStrip)
         }
 
-        tbEmojiBtn = makeToolbarIconBtn(R.drawable.ic_tb_emoji, "全量表情符号与搜索") {
+        // 固定右侧 1：专用“自定义工具栏 ＋”图标（随时点击放入/移出/排序工具栏图标）
+        tbCustomizeBtn = makeFixedToolbarIconBtn(R.drawable.ic_tb_customize, "自定义工具栏图标", dp(36)) {
             exitEmojiSearchMode(showIdle = false)
-            if (activePanel == BodyPanel.EMOJI) {
-                showBodyPanel(BodyPanel.QWERTY)
-            } else {
-                resetComposing(commitRaw = true)
-                showBodyPanel(BodyPanel.EMOJI)
-            }
-        }
-
-        tbCursorBtn = makeToolbarIconBtn(R.drawable.ic_tb_cursor, "光标与安全剪贴编辑") {
-            exitEmojiSearchMode(showIdle = false)
-            if (activePanel == BodyPanel.CURSOR_EDIT) {
+            if (activePanel == BodyPanel.TOOLBAR_CUSTOMIZE) {
                 showBodyPanel(BodyPanel.QWERTY)
             } else {
-                resetComposing(commitRaw = true)
-                showBodyPanel(BodyPanel.CURSOR_EDIT)
+                showBodyPanel(BodyPanel.TOOLBAR_CUSTOMIZE)
             }
         }
 
-        tbMicBtn = makeToolbarIconBtn(R.drawable.ic_tb_mic, "离线语音") {
-            exitEmojiSearchMode(showIdle = false)
-            pendingVoiceForTranslate = false
-            handleQuickVoiceTap()
-        }.apply {
-            setOnLongClickListener {
-                exitEmojiSearchMode(showIdle = false)
-                pendingVoiceForTranslate = false
-                openVoicePanelAndListen(autoStart = true)
-                true
-            }
-        }
-
-        tbHideBtn = makeToolbarIconBtn(R.drawable.ic_tb_hide, "收起键盘") {
+        // 固定右侧 2：收起键盘
+        tbHideBtn = makeFixedToolbarIconBtn(R.drawable.ic_tb_hide, "收起键盘", dp(36)) {
             requestHideSelf(0)
         }
 
         iconToolbar.addView(tbMenuBtn)
-        iconToolbar.addView(tbKeyboardBtn)
-        iconToolbar.addView(tbEmojiBtn)
-        iconToolbar.addView(tbCursorBtn)
-        iconToolbar.addView(tbMicBtn)
+        iconToolbar.addView(tbCustomScroll)
+        iconToolbar.addView(tbCustomizeBtn)
         iconToolbar.addView(tbHideBtn)
+
+        rebuildDynamicToolbarIcons()
     }
 
-    private fun makeToolbarIconBtn(drawableRes: Int, desc: String, onClick: () -> Unit): ImageButton {
+    private fun makeFixedToolbarIconBtn(drawableRes: Int, desc: String, widthPx: Int, onClick: () -> Unit): ImageButton {
         return ImageButton(this).apply {
             setImageResource(drawableRes)
             contentDescription = desc
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setPadding(dp(7), dp(6), dp(7), dp(6))
             background = keyBg(currentTheme.rootBg, currentTheme.funcKeyBg, 8)
-            layoutParams = LinearLayout.LayoutParams(0, dp(36), 1f).apply {
-                setMargins(dp(2), 0, dp(2), 0)
+            layoutParams = LinearLayout.LayoutParams(widthPx, dp(36)).apply {
+                setMargins(dp(1), 0, dp(1), 0)
             }
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun rebuildDynamicToolbarIcons() {
+        if (!::tbCustomStrip.isInitialized) return
+        tbCustomStrip.removeAllViews()
+        dynamicToolbarBtns.clear()
+
+        val items = enabledToolbarIds.mapNotNull { ToolbarCatalog.byId(it) }
+        val useWeight = items.size <= 6
+
+        for (tool in items) {
+            val btn = ImageButton(this).apply {
+                setImageResource(tool.iconRes)
+                contentDescription = tool.label
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(7), dp(6), dp(7), dp(6))
+                background = keyBg(currentTheme.rootBg, currentTheme.funcKeyBg, 8)
+                layoutParams = if (useWeight) {
+                    LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                        setMargins(dp(1), 0, dp(1), 0)
+                    }
+                } else {
+                    LinearLayout.LayoutParams(dp(44), dp(36)).apply {
+                        setMargins(dp(2), 0, dp(2), 0)
+                    }
+                }
+                setOnClickListener { handleToolbarToolClick(tool.id) }
+                if (tool.id == ToolbarCatalog.ID_MIC) {
+                    setOnLongClickListener {
+                        exitEmojiSearchMode(showIdle = false)
+                        pendingVoiceForTranslate = false
+                        openVoicePanelAndListen(autoStart = true)
+                        true
+                    }
+                }
+            }
+            dynamicToolbarBtns[tool.id] = btn
+            tbCustomStrip.addView(btn)
+        }
+        updateToolbarIconTints()
+    }
+
+    private fun handleToolbarToolClick(toolId: String) {
+        when (toolId) {
+            ToolbarCatalog.ID_NUMPAD -> {
+                if (!isEmojiSearchMode) resetComposing(commitRaw = true)
+                if (activePanel == BodyPanel.NUMPAD) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    showBodyPanel(BodyPanel.NUMPAD)
+                }
+            }
+            ToolbarCatalog.ID_EMOJI -> {
+                exitEmojiSearchMode(showIdle = false)
+                if (activePanel == BodyPanel.EMOJI) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    resetComposing(commitRaw = true)
+                    showBodyPanel(BodyPanel.EMOJI)
+                }
+            }
+            ToolbarCatalog.ID_CURSOR -> {
+                exitEmojiSearchMode(showIdle = false)
+                if (activePanel == BodyPanel.CURSOR_EDIT) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    resetComposing(commitRaw = true)
+                    showBodyPanel(BodyPanel.CURSOR_EDIT)
+                }
+            }
+            ToolbarCatalog.ID_TRANSLATE -> {
+                if (activePanel == BodyPanel.TRANSLATE) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    openTranslatePanelWithAutoRead()
+                }
+            }
+            ToolbarCatalog.ID_CLIPBOARD -> {
+                exitEmojiSearchMode(showIdle = false)
+                if (activePanel == BodyPanel.CLIPBOARD) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    resetComposing(commitRaw = true)
+                    showBodyPanel(BodyPanel.CLIPBOARD)
+                }
+            }
+            ToolbarCatalog.ID_MIC -> {
+                exitEmojiSearchMode(showIdle = false)
+                pendingVoiceForTranslate = false
+                handleQuickVoiceTap()
+            }
+            ToolbarCatalog.ID_VOICE_PANEL -> {
+                exitEmojiSearchMode(showIdle = false)
+                if (activePanel == BodyPanel.VOICE_PANEL) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    pendingVoiceForTranslate = false
+                    openVoicePanelAndListen(autoStart = true)
+                }
+            }
+            ToolbarCatalog.ID_SKIN -> {
+                exitEmojiSearchMode(showIdle = false)
+                if (activePanel == BodyPanel.SKIN) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    showBodyPanel(BodyPanel.SKIN)
+                }
+            }
+            ToolbarCatalog.ID_PRIVATE -> {
+                exitEmojiSearchMode(showIdle = false)
+                if (activePanel == BodyPanel.PRIVATE_PHRASES) {
+                    showBodyPanel(BodyPanel.QWERTY)
+                } else {
+                    showBodyPanel(BodyPanel.PRIVATE_PHRASES)
+                }
+            }
+            ToolbarCatalog.ID_SHRED -> {
+                val ok = ClipboardShredder.shred(this)
+                flashStatus(
+                    if (ok) "系统剪贴板已覆写粉碎" else "清空失败",
+                    if (ok) currentTheme.statusWarnText else currentTheme.statusDangerText
+                )
+            }
+            ToolbarCatalog.ID_SETTINGS -> {
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+            }
         }
     }
 
@@ -651,28 +820,200 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        val inMenuPanel = activePanel == BodyPanel.MORE_TOOLS ||
-            activePanel == BodyPanel.SKIN ||
-            activePanel == BodyPanel.PRIVATE_PHRASES ||
-            activePanel == BodyPanel.TRANSLATE ||
-            activePanel == BodyPanel.CLIPBOARD
-
-        styleIcon(tbMenuBtn, inMenuPanel)
-        styleIcon(tbKeyboardBtn, activePanel == BodyPanel.NUMPAD || activePanel == BodyPanel.SYMBOL)
-        styleIcon(tbEmojiBtn, activePanel == BodyPanel.EMOJI || isEmojiSearchMode)
-        styleIcon(tbCursorBtn, activePanel == BodyPanel.CURSOR_EDIT)
-
-        when {
-            isSensitiveLocked -> styleIcon(tbMicBtn, false, normalTint, 0.35f)
-            voiceRecorder.isActive() -> styleIcon(tbMicBtn, true, recordingTint, 1f)
-            activePanel == BodyPanel.VOICE_PANEL -> styleIcon(tbMicBtn, true, activeTint, 1f)
-            else -> styleIcon(tbMicBtn, false, normalTint, 1f)
-        }
-
+        styleIcon(tbMenuBtn, activePanel == BodyPanel.MORE_TOOLS)
+        styleIcon(tbCustomizeBtn, activePanel == BodyPanel.TOOLBAR_CUSTOMIZE)
         styleIcon(tbHideBtn, false)
+
+        for ((id, btn) in dynamicToolbarBtns) {
+            when (id) {
+                ToolbarCatalog.ID_NUMPAD -> styleIcon(btn, activePanel == BodyPanel.NUMPAD || activePanel == BodyPanel.SYMBOL)
+                ToolbarCatalog.ID_EMOJI -> styleIcon(btn, activePanel == BodyPanel.EMOJI || isEmojiSearchMode)
+                ToolbarCatalog.ID_CURSOR -> styleIcon(btn, activePanel == BodyPanel.CURSOR_EDIT)
+                ToolbarCatalog.ID_TRANSLATE -> styleIcon(btn, activePanel == BodyPanel.TRANSLATE)
+                ToolbarCatalog.ID_CLIPBOARD -> styleIcon(btn, activePanel == BodyPanel.CLIPBOARD)
+                ToolbarCatalog.ID_SKIN -> styleIcon(btn, activePanel == BodyPanel.SKIN)
+                ToolbarCatalog.ID_PRIVATE -> styleIcon(btn, activePanel == BodyPanel.PRIVATE_PHRASES)
+                ToolbarCatalog.ID_MIC -> {
+                    when {
+                        isSensitiveLocked -> styleIcon(btn, false, normalTint, 0.35f)
+                        voiceRecorder.isActive() -> styleIcon(btn, true, recordingTint, 1f)
+                        activePanel == BodyPanel.VOICE_PANEL -> styleIcon(btn, true, activeTint, 1f)
+                        else -> styleIcon(btn, false, normalTint, 1f)
+                    }
+                }
+                ToolbarCatalog.ID_VOICE_PANEL -> {
+                    when {
+                        isSensitiveLocked -> styleIcon(btn, false, normalTint, 0.35f)
+                        activePanel == BodyPanel.VOICE_PANEL -> styleIcon(btn, true, activeTint, 1f)
+                        else -> styleIcon(btn, false, normalTint, 1f)
+                    }
+                }
+                else -> styleIcon(btn, false)
+            }
+        }
     }
 
-    // ==================== 2. 候选词 / 40+ 联想 / 表情搜索结果 / 状态速览条 ====================
+    // ==================== 2. 自定义工具栏面板（自由勾选放入/移出 + 左右排序） ====================
+
+    private fun buildToolbarCustomizeOverlay() {
+        toolbarCustomizeOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(30)
+            ).apply { bottomMargin = dp(4) }
+        }
+        tbCustTitle = TextView(this).apply {
+            text = "自定义工具栏（点击放入/移出 · 可调顺序）"
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        tbCustResetBtn = makeMiniPill("默认", currentTheme.funcKeyBg) {
+            saveAndApplyToolbarIds(ToolbarCatalog.DEFAULT_IDS)
+            renderToolbarCustomizeList()
+            flashStatus("工具栏已恢复默认配置", currentTheme.statusNormalText)
+        }
+        tbCustDoneBtn = makeMiniPill("完成", currentTheme.secondaryAccentBg) {
+            showBodyPanel(BodyPanel.QWERTY)
+        }
+        headerRow.addView(tbCustTitle)
+        headerRow.addView(tbCustResetBtn)
+        headerRow.addView(tbCustDoneBtn)
+        toolbarCustomizeOverlay.addView(headerRow)
+
+        tbCustListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addView(tbCustListContainer)
+        }
+        toolbarCustomizeOverlay.addView(scroll)
+    }
+
+    private fun saveAndApplyToolbarIds(newIds: List<String>) {
+        val sanitized = ToolbarCatalog.sanitize(newIds)
+        enabledToolbarIds = sanitized
+        val cur = CryptoStore.loadSettings(this)
+        CryptoStore.saveSettings(this, cur.copy(toolbarIds = sanitized))
+        rebuildDynamicToolbarIcons()
+    }
+
+    private fun renderToolbarCustomizeList() {
+        if (!::tbCustListContainer.isInitialized) return
+        val t = currentTheme
+        tbCustListContainer.removeAllViews()
+
+        // 按当前工具栏已放入顺序排在前面，未放入的排在后面，直观清晰
+        val orderedEnabled = enabledToolbarIds.mapNotNull { ToolbarCatalog.byId(it) }
+        val disabled = ToolbarCatalog.ALL.filter { it.id !in enabledToolbarIds }
+        val displayList = orderedEnabled + disabled
+
+        for (tool in displayList) {
+            val posInToolbar = enabledToolbarIds.indexOf(tool.id)
+            val isEnabled = posInToolbar >= 0
+
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = roundedBg(if (isEnabled) t.keyNormalBg else t.candidateBarBg, 7)
+                setPadding(dp(8), dp(4), dp(6), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+
+            val iconView = ImageView(this).apply {
+                setImageResource(tool.iconRes)
+                setColorFilter(
+                    Color.parseColor(if (isEnabled) t.statusPinyinText else t.idleHintText),
+                    PorterDuff.Mode.SRC_IN
+                )
+                layoutParams = LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(8) }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            textCol.addView(TextView(this).apply {
+                text = if (isEnabled) "${posInToolbar + 1}. ${tool.label}" else tool.label
+                textSize = 13f
+                typeface = if (isEnabled) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                setTextColor(Color.parseColor(if (isEnabled) t.keyText else t.idleHintText))
+                maxLines = 1
+            })
+            textCol.addView(TextView(this).apply {
+                text = tool.desc
+                textSize = 10.5f
+                setTextColor(Color.parseColor(t.idleHintText))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+
+            row.addView(iconView)
+            row.addView(textCol)
+
+            if (isEnabled) {
+                if (posInToolbar > 0) {
+                    row.addView(makeMiniPill("←", t.funcKeyBg) {
+                        val mutable = enabledToolbarIds.toMutableList()
+                        val item = mutable.removeAt(posInToolbar)
+                        mutable.add(posInToolbar - 1, item)
+                        saveAndApplyToolbarIds(mutable)
+                        renderToolbarCustomizeList()
+                    })
+                }
+                if (posInToolbar < enabledToolbarIds.lastIndex) {
+                    row.addView(makeMiniPill("→", t.funcKeyBg) {
+                        val mutable = enabledToolbarIds.toMutableList()
+                        val item = mutable.removeAt(posInToolbar)
+                        mutable.add(posInToolbar + 1, item)
+                        saveAndApplyToolbarIds(mutable)
+                        renderToolbarCustomizeList()
+                    })
+                }
+                row.addView(makeMiniPill("移出", t.toolbarShredBg) {
+                    if (enabledToolbarIds.size <= 1) {
+                        flashStatus("工具栏至少保留 1 个图标", t.statusWarnText)
+                        return@makeMiniPill
+                    }
+                    val mutable = enabledToolbarIds.toMutableList()
+                    mutable.remove(tool.id)
+                    saveAndApplyToolbarIds(mutable)
+                    renderToolbarCustomizeList()
+                })
+            } else {
+                row.addView(makeMiniPill("＋ 放入", t.accentBg) {
+                    val mutable = enabledToolbarIds.toMutableList()
+                    mutable.add(tool.id)
+                    saveAndApplyToolbarIds(mutable)
+                    renderToolbarCustomizeList()
+                })
+            }
+
+            tbCustListContainer.addView(row)
+        }
+    }
+
+    // ==================== 3. 候选词 / 40+ 联想 / 表情搜索 / 状态速览条 ====================
 
     private fun buildCandidateAndStatusBar() {
         candidateBarFrame = FrameLayout(this).apply {
@@ -767,7 +1108,6 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun onCandidateChipClicked(index: Int) {
-        // 表情搜索模式：槽位 0 为退出搜索，槽位 1..N 为匹配表情点击直输
         if (isEmojiSearchMode) {
             if (index == 0) {
                 exitEmojiSearchMode(showIdle = true)
@@ -775,8 +1115,7 @@ class PureInputMethodService : InputMethodService() {
             }
             val emIdx = index - 1
             if (emIdx in activeEmojiSearchResults.indices) {
-                val em = activeEmojiSearchResults[emIdx].emoji
-                commitEmojiAndRecord(em)
+                commitEmojiAndRecord(activeEmojiSearchResults[emIdx].emoji)
             }
             return
         }
@@ -816,17 +1155,17 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 3. 统一切换主体覆盖面板（零闪烁） ====================
+    // ==================== 4. 统一切换主体覆盖面板（零闪烁） ====================
 
     private fun showBodyPanel(panel: BodyPanel) {
         activePanel = panel
         if (!::keyboardRowsContainer.isInitialized) return
 
-        // QWERTY 保持 INVISIBLE 锁死整个键盘窗口高度，避免任何面板切换引发跳动
         keyboardRowsContainer.visibility = if (panel == BodyPanel.QWERTY) View.VISIBLE else View.INVISIBLE
         numpadOverlay.visibility = if (panel == BodyPanel.NUMPAD) View.VISIBLE else View.GONE
         symbolPanelOverlay.visibility = if (panel == BodyPanel.SYMBOL) View.VISIBLE else View.GONE
         moreToolsOverlay.visibility = if (panel == BodyPanel.MORE_TOOLS) View.VISIBLE else View.GONE
+        toolbarCustomizeOverlay.visibility = if (panel == BodyPanel.TOOLBAR_CUSTOMIZE) View.VISIBLE else View.GONE
         emojiPanelOverlay.visibility = if (panel == BodyPanel.EMOJI) View.VISIBLE else View.GONE
         translateOverlay.visibility = if (panel == BodyPanel.TRANSLATE) View.VISIBLE else View.GONE
         clipboardOverlay.visibility = if (panel == BodyPanel.CLIPBOARD) View.VISIBLE else View.GONE
@@ -835,7 +1174,6 @@ class PureInputMethodService : InputMethodService() {
         privatePanelOverlay.visibility = if (panel == BodyPanel.PRIVATE_PHRASES) View.VISIBLE else View.GONE
         voicePanelOverlay.visibility = if (panel == BodyPanel.VOICE_PANEL) View.VISIBLE else View.GONE
 
-        // 离开私密面板或加密剪贴板时立即清除内存列表视图，不留残影
         if (panel == BodyPanel.PRIVATE_PHRASES) {
             cachedPhrases = CryptoStore.loadPhrases(this)
             renderPrivatePanelItems()
@@ -851,6 +1189,15 @@ class PureInputMethodService : InputMethodService() {
             if (::clipListContainer.isInitialized) clipListContainer.removeAllViews()
         }
 
+        if (panel == BodyPanel.TOOLBAR_CUSTOMIZE) {
+            renderToolbarCustomizeList()
+        }
+        if (panel == BodyPanel.CURSOR_EDIT) {
+            updateCursorSelectBtnStyle()
+            refreshCursorPreview()
+        } else {
+            stopCursorRepeat()
+        }
         if (panel == BodyPanel.EMOJI) {
             renderEmojiCategory(selectedEmojiCategory)
         }
@@ -869,7 +1216,265 @@ class PureInputMethodService : InputMethodService() {
         refreshStatusBar()
     }
 
-    // ==================== 4. 功能 1：全量表情符号 + 分类 + 实时搜索 ====================
+    // ==================== 5. 升级版精准光标编辑面板（上下左右 + 按词 + 文首文尾 + 触控滑轨精准定位） ====================
+
+    private fun buildCursorEditOverlay() {
+        cursorEditOverlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        cursorPrimaryBtns.clear()
+        cursorFuncBtns.clear()
+
+        // Row 0: 实时插入点精准预览条（显示 前文 ▎ 后文 与精确字符坐标）
+        cursorPreviewText = TextView(this).apply {
+            text = "插入点预览：▎"
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
+            background = roundedBg(currentTheme.candidateBarBg, 6)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(24)
+            ).apply { bottomMargin = dp(3) }
+        }
+        cursorEditOverlay.addView(cursorPreviewText)
+
+        // Row 1: 全选 | 选字开关 | 安全复制 | 安全剪切 | 剪贴板
+        val row1 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 0.92f)
+        }
+        val selAllBtn = makeNumpadCell("全选", 12.5f, true, isVerticalWeighted = false, weight = 0.85f) {
+            currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+            uiHandler.postDelayed({ refreshCursorPreview() }, 40L)
+        }
+        cursorSelectToggleBtn = makeNumpadCell("选字:关", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
+            isCursorSelectMode = !isCursorSelectMode
+            if (isCursorSelectMode) {
+                CursorController.captureAnchor(currentInputConnection)
+            } else {
+                CursorController.resetAnchor()
+            }
+            updateCursorSelectBtnStyle()
+            refreshCursorPreview()
+        }
+        val safeCopyBtn = makeNumpadCell("安全复制", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
+            performSafeCopyOrCut(isCut = false)
+        }
+        val safeCutBtn = makeNumpadCell("安全剪切", 12.5f, true, isVerticalWeighted = false, weight = 1.05f) {
+            performSafeCopyOrCut(isCut = true)
+            uiHandler.postDelayed({ refreshCursorPreview() }, 40L)
+        }
+        val openVaultBtn = makeNumpadCell("剪贴板", 12.5f, true, isVerticalWeighted = false, weight = 0.95f) {
+            showBodyPanel(BodyPanel.CLIPBOARD)
+        }
+        cursorFuncBtns.addAll(listOf(selAllBtn, safeCopyBtn, safeCutBtn, openVaultBtn))
+        row1.addView(selAllBtn)
+        row1.addView(cursorSelectToggleBtn)
+        row1.addView(safeCopyBtn)
+        row1.addView(safeCutBtn)
+        row1.addView(openVaultBtn)
+        cursorEditOverlay.addView(row1)
+
+        // Row 2: 文首 | 按词左 | ↑ 上移 | 按词右 | 文尾
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.05f)
+        }
+        val homeBtn = makeNumpadCell("⤒文首", 13f, true, isVerticalWeighted = false, weight = 1f) {
+            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
+        val wordLeftBtn = makeNumpadCell("词←", 14f, false, isVerticalWeighted = false, weight = 1f, onClick = null)
+        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
+
+        val upBtn = makeNumpadCell("↑", 18f, false, isVerticalWeighted = false, weight = 1.15f, onClick = null)
+        attachRepeatCursorTouch(upBtn, CursorAction.UP)
+
+        val wordRightBtn = makeNumpadCell("词→", 14f, false, isVerticalWeighted = false, weight = 1f, onClick = null)
+        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
+
+        val endBtn = makeNumpadCell("文尾⤓", 13f, true, isVerticalWeighted = false, weight = 1f) {
+            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
+
+        cursorFuncBtns.addAll(listOf(homeBtn, endBtn))
+        cursorPrimaryBtns.addAll(listOf(wordLeftBtn, upBtn, wordRightBtn))
+        row2.addView(homeBtn)
+        row2.addView(wordLeftBtn)
+        row2.addView(upBtn)
+        row2.addView(wordRightBtn)
+        row2.addView(endBtn)
+        cursorEditOverlay.addView(row2)
+
+        // Row 3: ← 左移 | ↓ 下移 | → 右移 | ⌫ 连删 | 返回
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.05f)
+        }
+        val leftBtn = makeNumpadCell("←", 18f, false, isVerticalWeighted = false, weight = 1.15f, onClick = null)
+        attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
+
+        val downBtn = makeNumpadCell("↓", 18f, false, isVerticalWeighted = false, weight = 1.15f, onClick = null)
+        attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
+
+        val rightBtn = makeNumpadCell("→", 18f, false, isVerticalWeighted = false, weight = 1.15f, onClick = null)
+        attachRepeatCursorTouch(rightBtn, CursorAction.RIGHT)
+
+        cursorDelBtn = makeNumpadCell("⌫", 17f, true, isVerticalWeighted = false, weight = 0.9f, onClick = null)
+        attachRepeatDeleteTouch(cursorDelBtn)
+
+        cursorBackBtn = makeNumpadCell("返回", 13.5f, true, isVerticalWeighted = false, weight = 0.95f) {
+            showBodyPanel(BodyPanel.QWERTY)
+        }
+
+        cursorPrimaryBtns.addAll(listOf(leftBtn, downBtn, rightBtn))
+        row3.addView(leftBtn)
+        row3.addView(downBtn)
+        row3.addView(rightBtn)
+        row3.addView(cursorDelBtn)
+        row3.addView(cursorBackBtn)
+        cursorEditOverlay.addView(row3)
+
+        // Row 4: 精准触控定位滑轨（左右平滑拖动逐字精调插入位置，松手即停）
+        cursorTrackpadView = TextView(this).apply {
+            text = "◀  左右滑动滑轨 · 精确定位插入位置  ▶"
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(currentTheme.funcKeyText))
+            background = keyBg(currentTheme.funcKeyBg, currentTheme.accentBg, 8)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                0.85f
+            ).apply { setMargins(dp(2), dp(3), dp(2), dp(1)) }
+        }
+        attachPrecisionTrackpadTouch(cursorTrackpadView)
+        cursorEditOverlay.addView(cursorTrackpadView)
+    }
+
+    private fun updateCursorSelectBtnStyle() {
+        if (!::cursorSelectToggleBtn.isInitialized) return
+        val t = currentTheme
+        cursorSelectToggleBtn.text = if (isCursorSelectMode) "选字:开" else "选字:关"
+        cursorSelectToggleBtn.setTextColor(Color.parseColor(if (isCursorSelectMode) t.accentText else t.funcKeyText))
+        cursorSelectToggleBtn.background = keyBg(
+            if (isCursorSelectMode) t.accentBg else t.funcKeyBg,
+            t.accentPressedBg,
+            7
+        )
+    }
+
+    private fun refreshCursorPreview() {
+        if (!::cursorPreviewText.isInitialized || activePanel != BodyPanel.CURSOR_EDIT) return
+        val snap = CursorController.readSnapshot(currentInputConnection)
+        val posInfo = when {
+            snap.selectedLen > 0 -> "已选${snap.selectedLen}字"
+            snap.totalLen >= 0 -> "${snap.cursorPos}/${snap.totalLen}"
+            else -> "就绪"
+        }
+        val beforeShow = if (snap.beforeSnippet.isEmpty()) "" else snap.beforeSnippet
+        val afterShow = if (snap.afterSnippet.isEmpty()) "" else snap.afterSnippet
+        cursorPreviewText.text = "[$posInfo]  $beforeShow▎$afterShow"
+    }
+
+    private fun executeCursorAction(action: CursorAction) {
+        val ic = currentInputConnection
+        when (action) {
+            CursorAction.LEFT -> CursorController.moveHorizontal(ic, -1, isCursorSelectMode)
+            CursorAction.RIGHT -> CursorController.moveHorizontal(ic, 1, isCursorSelectMode)
+            CursorAction.UP -> CursorController.moveVertical(ic, down = false, selectMode = isCursorSelectMode)
+            CursorAction.DOWN -> CursorController.moveVertical(ic, down = true, selectMode = isCursorSelectMode)
+            CursorAction.WORD_LEFT -> CursorController.moveByWord(ic, forward = false, selectMode = isCursorSelectMode)
+            CursorAction.WORD_RIGHT -> CursorController.moveByWord(ic, forward = true, selectMode = isCursorSelectMode)
+            CursorAction.NONE -> return
+        }
+        uiHandler.postDelayed({ refreshCursorPreview() }, 25L)
+    }
+
+    private fun stopCursorRepeat() {
+        repeatCursorAction = CursorAction.NONE
+        uiHandler.removeCallbacks(cursorRepeatRunnable)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachRepeatCursorTouch(btn: Button, action: CursorAction) {
+        btn.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.isPressed = true
+                    stopCursorRepeat()
+                    repeatCursorAction = action
+                    executeCursorAction(action)
+                    uiHandler.postDelayed(cursorRepeatRunnable, 280L)
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    stopCursorRepeat()
+                    refreshCursorPreview()
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachPrecisionTrackpadTouch(trackpad: TextView) {
+        val stepPx = maxOf(10f, dp(11).toFloat())
+        var movedDuringTouch = false
+        trackpad.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.isPressed = true
+                    trackpadLastX = event.x
+                    trackpadCarryPx = 0f
+                    movedDuringTouch = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - trackpadLastX
+                    trackpadLastX = event.x
+                    trackpadCarryPx += dx
+                    val steps = (trackpadCarryPx / stepPx).toInt()
+                    if (steps != 0) {
+                        movedDuringTouch = true
+                        trackpadCarryPx -= steps * stepPx
+                        CursorController.moveHorizontal(currentInputConnection, steps, isCursorSelectMode)
+                        refreshCursorPreview()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    view.isPressed = false
+                    if (!movedDuringTouch && event.actionMasked == MotionEvent.ACTION_UP && view.width > 0) {
+                        // 轻点滑轨左半区/右半区实现单字精准微调
+                        val dir = if (event.x < view.width / 2f) -1 else 1
+                        CursorController.moveHorizontal(currentInputConnection, dir, isCursorSelectMode)
+                        refreshCursorPreview()
+                    }
+                    trackpadCarryPx = 0f
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    // ==================== 6. 全量表情符号 + 分类 + 实时搜索 ====================
 
     private fun buildEmojiPanelOverlay() {
         emojiPanelOverlay = LinearLayout(this).apply {
@@ -884,7 +1489,6 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 顶栏：← 返回 + 🔍 搜索 + 横滑 10 分类标签（复刻参考截图风格）
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -958,7 +1562,6 @@ class PureInputMethodService : InputMethodService() {
         topRow.addView(tabsScroll)
         emojiPanelOverlay.addView(topRow)
 
-        // 当前分类标题
         emojiCategoryTitleView = TextView(this).apply {
             text = "最近使用的表情符号"
             textSize = 11f
@@ -967,7 +1570,6 @@ class PureInputMethodService : InputMethodService() {
         }
         emojiPanelOverlay.addView(emojiCategoryTitleView)
 
-        // 中部 8 列可滚动全表情网格
         emojiGridContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -977,7 +1579,6 @@ class PureInputMethodService : InputMethodService() {
         }
         emojiPanelOverlay.addView(emojiGridScroll)
 
-        // 底栏：返回 + 表情总数提示 + ⌫ 加速连删
         val bottomRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1024,7 +1625,6 @@ class PureInputMethodService : InputMethodService() {
             val emojis: List<String> = if (catId == EmojiEngine.CAT_RECENT) {
                 val recents = CryptoStore.loadRecentEmojis(applicationContext)
                 if (recents.isEmpty()) {
-                    // 首次无历史时展示精选常用表情引导
                     emojiEngine.getCategory(0).take(32).map { it.emoji }
                 } else {
                     recents
@@ -1062,9 +1662,7 @@ class PureInputMethodService : InputMethodService() {
                         gravity = Gravity.CENTER
                         background = keyBg(currentTheme.overlayBg, currentTheme.keyPressedBg, 8)
                         layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
-                        setOnClickListener {
-                            commitEmojiAndRecord(em)
-                        }
+                        setOnClickListener { commitEmojiAndRecord(em) }
                     }
                     row.addView(tv)
                 } else {
@@ -1101,9 +1699,7 @@ class PureInputMethodService : InputMethodService() {
         emojiSearchQuery.clear()
         activeEmojiSearchResults = emptyList()
         updateToolbarIconTints()
-        if (showIdle) {
-            showIdleStatusView()
-        }
+        if (showIdle) showIdleStatusView()
     }
 
     private fun updateEmojiSearchResultsAsync() {
@@ -1132,7 +1728,6 @@ class PureInputMethodService : InputMethodService() {
         candidateScroll.visibility = View.VISIBLE
         candidateScroll.scrollTo(0, 0)
 
-        // 槽位 0：搜索词 + 退出按钮
         val exitChip = candidatePool[0]
         exitChip.text = if (query.isEmpty()) "✕ 搜表情(输拼音/英/数)" else "✕ 搜:$query"
         exitChip.textSize = 12f
@@ -1154,7 +1749,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 5. 功能 2：离线 6 语种翻译面板（简繁/英/日/韩/越） ====================
+    // ==================== 7. 离线 6 语种翻译面板 ====================
 
     private fun buildTranslateOverlay() {
         translateOverlay = LinearLayout(this).apply {
@@ -1169,7 +1764,6 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 顶部语言切换行：[简中] ⇄ [英语]  [读框] [返回]
         val topRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1218,7 +1812,6 @@ class PureInputMethodService : InputMethodService() {
         topRow.addView(transCloseBtn)
         translateOverlay.addView(topRow)
 
-        // 中部：原文预览 + 译文展示区
         transSourcePreview = TextView(this).apply {
             text = "原文：请在输入框打字或点下方“语音译”，再一键离线翻译"
             textSize = 12f
@@ -1257,7 +1850,6 @@ class PureInputMethodService : InputMethodService() {
         resultScroll.addView(transResultPreview)
         translateOverlay.addView(resultScroll)
 
-        // 底部操作按钮行
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(38))
@@ -1351,7 +1943,6 @@ class PureInputMethodService : InputMethodService() {
             selected
         } else {
             val before = ic?.getTextBeforeCursor(260, 0)?.toString().orEmpty()
-            // 优先取最后一行非空文本
             val lastLine = before.substringAfterLast('\n').trim()
             val candidate = if (lastLine.isNotEmpty()) lastLine else before.trim()
             transSourceCharLen = candidate.length
@@ -1385,7 +1976,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 6. 功能 3：加密真实剪贴板 + 历史 + 虚假读取保护 ====================
+    // ==================== 8. 加密真实剪贴板 + 历史 + 虚假读取保护 ====================
 
     private fun buildClipboardOverlay() {
         clipboardOverlay = LinearLayout(this).apply {
@@ -1400,7 +1991,6 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 顶栏：标题 + 伪装保护开关 + 返回
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1437,7 +2027,6 @@ class PureInputMethodService : InputMethodService() {
         headerRow.addView(clipBackBtn)
         clipboardOverlay.addView(headerRow)
 
-        // 操作条：安全复制 / 安全剪切 / 写假占位 / 清空未置顶
         val opsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1466,7 +2055,6 @@ class PureInputMethodService : InputMethodService() {
         opsRow.addView(clipClearUnpinnedBtn)
         clipboardOverlay.addView(opsRow)
 
-        // 历史列表（内部解密显示，点击直写 commitText 上屏）
         clipListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1486,11 +2074,6 @@ class PureInputMethodService : InputMethodService() {
         )
     }
 
-    /**
-     * 真正零系统剪贴板的安全复制/剪切：
-     * 直接通过 InputConnection 读取文本 -> AES-GCM 加密存入输入法内部数据库 ->
-     * 立即往 Android 系统剪贴板写入随机无意义占位文本。
-     */
     private fun performSafeCopyOrCut(isCut: Boolean) {
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
@@ -1501,7 +2084,6 @@ class PureInputMethodService : InputMethodService() {
             captured = selected
             hadSelection = true
         } else if (!isCut) {
-            // 未选中文字点“安全复制”时，自动提取当前输入框全文直接加密入库（不碰系统剪贴板）
             val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString().orEmpty()
             captured = if (extracted.isNotEmpty()) {
                 extracted
@@ -1540,7 +2122,6 @@ class PureInputMethodService : InputMethodService() {
         updateClipboardGuardBtn()
         val t = currentTheme
 
-        // 先顺手拦截一次外部系统板的新内容
         if (decoyClipboardGuard) {
             EncryptedClipboardManager.interceptSystemClipboardIfNeeded(this)
         }
@@ -1588,7 +2169,6 @@ class PureInputMethodService : InputMethodService() {
                 ellipsize = TextUtils.TruncateAt.END
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 setOnClickListener {
-                    // 核心：内部解密后走 commitText 直接上屏，全程不触碰系统 ClipboardManager
                     currentInputConnection?.commitText(item.text, 1)
                     flashStatus("已解密直输上屏(未走系统剪贴板)", currentTheme.statusNormalText)
                 }
@@ -1610,7 +2190,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 7. 经典九宫格数字键盘 ====================
+    // ==================== 9. 经典九宫格数字键盘 ====================
 
     private fun buildNumpadOverlay() {
         numpadOverlay = LinearLayout(this).apply {
@@ -1774,7 +2354,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 8. 符号扩展面板 ====================
+    // ==================== 10. 符号扩展面板 ====================
 
     private fun buildSymbolPanelOverlay() {
         symbolPanelOverlay = LinearLayout(this).apply {
@@ -1837,7 +2417,7 @@ class PureInputMethodService : InputMethodService() {
         symbolPanelOverlay.addView(bottomRow)
     }
 
-    // ==================== 9. 功能中心面板（四格图标） ====================
+    // ==================== 11. 功能中心面板 ====================
 
     private fun buildMoreToolsOverlay() {
         moreToolsOverlay = LinearLayout(this).apply {
@@ -1864,23 +2444,24 @@ class PureInputMethodService : InputMethodService() {
             setTextColor(Color.parseColor(currentTheme.statusPinyinText))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        moreToolsBackBtn = makeMiniPill("返回键盘", currentTheme.secondaryAccentBg) {
+        moreToolsCustomBtn = makeMiniPill("自定义工具栏", currentTheme.accentBg) {
+            showBodyPanel(BodyPanel.TOOLBAR_CUSTOMIZE)
+        }
+        moreToolsBackBtn = makeMiniPill("返回", currentTheme.secondaryAccentBg) {
             showBodyPanel(BodyPanel.QWERTY)
         }
         headerRow.addView(moreToolsTitle)
+        headerRow.addView(moreToolsCustomBtn)
         headerRow.addView(moreToolsBackBtn)
         moreToolsOverlay.addView(headerRow)
 
         val tilesRow1 = listOf(
             "加密剪贴板" to { showBodyPanel(BodyPanel.CLIPBOARD) },
             "离线翻译" to { openTranslatePanelWithAutoRead() },
-            "7色皮肤" to { showBodyPanel(BodyPanel.SKIN) }
+            "精准光标" to { showBodyPanel(BodyPanel.CURSOR_EDIT) }
         )
         val tilesRow2 = listOf(
-            "大屏语音" to {
-                pendingVoiceForTranslate = false
-                openVoicePanelAndListen(autoStart = true)
-            },
+            "7色皮肤" to { showBodyPanel(BodyPanel.SKIN) },
             "私密直输" to { showBodyPanel(BodyPanel.PRIVATE_PHRASES) },
             "听写设置" to {
                 val intent = Intent(this, MainActivity::class.java).apply {
@@ -1919,133 +2500,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 10. 光标与安全编辑面板 (<I>) ====================
-
-    private fun buildCursorEditOverlay() {
-        cursorEditOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            visibility = View.GONE
-            isClickable = true
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        cursorActionBtns.clear()
-
-        cursorTitle = TextView(this).apply {
-            text = "光标移动与零系统板安全复制/剪切"
-            textSize = 12f
-            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
-            setPadding(dp(2), 0, dp(2), dp(4))
-        }
-        cursorEditOverlay.addView(cursorTitle)
-
-        // Row 1: 全选 / 安全复制(不进系统板) / 安全剪切(不进系统板) / 加密剪贴板
-        val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val selAllBtn = makeNumpadCell("全选", 13.5f, false, isVerticalWeighted = false, weight = 0.85f) {
-            currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
-        }
-        val safeCopyBtn = makeNumpadCell("安全复制", 13.5f, false, isVerticalWeighted = false, weight = 1.05f) {
-            performSafeCopyOrCut(isCut = false)
-        }
-        val safeCutBtn = makeNumpadCell("安全剪切", 13.5f, false, isVerticalWeighted = false, weight = 1.05f) {
-            performSafeCopyOrCut(isCut = true)
-        }
-        val openVaultBtn = makeNumpadCell("安全粘贴", 13.5f, false, isVerticalWeighted = false, weight = 1.05f) {
-            showBodyPanel(BodyPanel.CLIPBOARD)
-        }
-        cursorActionBtns.addAll(listOf(selAllBtn, safeCopyBtn, safeCutBtn, openVaultBtn))
-        row1.addView(selAllBtn)
-        row1.addView(safeCopyBtn)
-        row1.addView(safeCutBtn)
-        row1.addView(openVaultBtn)
-        cursorEditOverlay.addView(row1)
-
-        // Row 2: ← 左移 / → 右移 / ⌫ 删字
-        val row2 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.15f)
-        }
-        val leftBtn = makeNumpadCell("← 左移光标", 15f, false, isVerticalWeighted = false, weight = 1.3f, onClick = null)
-        attachRepeatNavTouch(leftBtn, KeyEvent.KEYCODE_DPAD_LEFT)
-        cursorActionBtns.add(leftBtn)
-
-        val rightBtn = makeNumpadCell("右移光标 →", 15f, false, isVerticalWeighted = false, weight = 1.3f, onClick = null)
-        attachRepeatNavTouch(rightBtn, KeyEvent.KEYCODE_DPAD_RIGHT)
-        cursorActionBtns.add(rightBtn)
-
-        cursorDelBtn = makeNumpadCell("⌫ 删字", 15f, true, isVerticalWeighted = false, weight = 1f, onClick = null)
-        attachRepeatDeleteTouch(cursorDelBtn)
-
-        row2.addView(leftBtn)
-        row2.addView(rightBtn)
-        row2.addView(cursorDelBtn)
-        cursorEditOverlay.addView(row2)
-
-        // Row 3: 写假占位 / 粉碎系统板 / 返回键盘
-        val row3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val decoyBtn = makeNumpadCell("写假占位", 13.5f, true, isVerticalWeighted = false, weight = 1f) {
-            val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
-            flashStatus("系统剪贴板已写假占位: $decoy", currentTheme.statusWarnText)
-        }
-        cursorActionBtns.add(decoyBtn)
-
-        val shredEditBtn = makeNumpadCell("粉碎系统板", 13.5f, true, isVerticalWeighted = false, weight = 1f) {
-            val ok = ClipboardShredder.shred(this)
-            flashStatus(
-                if (ok) "系统剪贴板已彻底清空" else "清空失败",
-                if (ok) currentTheme.statusWarnText else currentTheme.statusDangerText
-            )
-        }
-        cursorActionBtns.add(shredEditBtn)
-
-        cursorBackBtn = makeNumpadCell("返回键盘", 13.5f, true, isVerticalWeighted = false, weight = 1.2f) {
-            showBodyPanel(BodyPanel.QWERTY)
-        }
-
-        row3.addView(decoyBtn)
-        row3.addView(shredEditBtn)
-        row3.addView(cursorBackBtn)
-        cursorEditOverlay.addView(row3)
-    }
-
-    private fun stopNavRepeat() {
-        repeatNavKeyCode = 0
-        uiHandler.removeCallbacks(navRepeatRunnable)
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun attachRepeatNavTouch(btn: Button, keyCode: Int) {
-        btn.setOnTouchListener { view, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    view.isPressed = true
-                    stopNavRepeat()
-                    repeatNavKeyCode = keyCode
-                    sendDownUpKeyEvents(keyCode)
-                    uiHandler.postDelayed(navRepeatRunnable, 300L)
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    view.isPressed = false
-                    stopNavRepeat()
-                    true
-                }
-                else -> false
-            }
-        }
-    }
-
-    // ==================== 11. 7 色皮肤原位同步换肤 ====================
+    // ==================== 12. 7 色皮肤原位同步换肤 ====================
 
     private fun applyThemeInPlace(theme: KeyboardTheme) {
         currentTheme = theme
@@ -2106,11 +2561,21 @@ class PureInputMethodService : InputMethodService() {
         if (::moreToolsOverlay.isInitialized) {
             moreToolsOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
             moreToolsTitle.setTextColor(Color.parseColor(theme.statusPinyinText))
+            moreToolsCustomBtn.background = roundedBg(theme.accentBg, 6)
             moreToolsBackBtn.background = roundedBg(theme.secondaryAccentBg, 6)
             for (b in moreToolsTileBtns) {
                 b.setTextColor(Color.parseColor(theme.keyText))
                 b.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 10)
             }
+        }
+
+        if (::toolbarCustomizeOverlay.isInitialized) {
+            toolbarCustomizeOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
+            tbCustTitle.setTextColor(Color.parseColor(theme.statusPinyinText))
+            tbCustResetBtn.background = roundedBg(theme.funcKeyBg, 6)
+            tbCustResetBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            tbCustDoneBtn.background = roundedBg(theme.secondaryAccentBg, 6)
+            if (activePanel == BodyPanel.TOOLBAR_CUSTOMIZE) renderToolbarCustomizeList()
         }
 
         if (::emojiPanelOverlay.isInitialized) {
@@ -2168,15 +2633,23 @@ class PureInputMethodService : InputMethodService() {
 
         if (::cursorEditOverlay.isInitialized) {
             cursorEditOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
-            cursorTitle.setTextColor(Color.parseColor(theme.statusPinyinText))
-            for (b in cursorActionBtns) {
+            cursorPreviewText.setTextColor(Color.parseColor(theme.statusPinyinText))
+            cursorPreviewText.background = roundedBg(theme.candidateBarBg, 6)
+            for (b in cursorPrimaryBtns) {
                 b.setTextColor(Color.parseColor(theme.keyText))
                 b.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 7)
             }
+            for (b in cursorFuncBtns) {
+                b.setTextColor(Color.parseColor(theme.funcKeyText))
+                b.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 7)
+            }
+            updateCursorSelectBtnStyle()
             cursorDelBtn.setTextColor(Color.parseColor(theme.funcKeyText))
             cursorDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 7)
             cursorBackBtn.setTextColor(Color.parseColor(theme.accentText))
             cursorBackBtn.background = keyBg(theme.secondaryAccentBg, theme.secondaryAccentPressedBg, 7)
+            cursorTrackpadView.setTextColor(Color.parseColor(theme.funcKeyText))
+            cursorTrackpadView.background = keyBg(theme.funcKeyBg, theme.accentBg, 8)
         }
 
         if (::privatePanelOverlay.isInitialized) {
@@ -2307,7 +2780,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 12. 主键盘固定网格 ====================
+    // ==================== 13. 主键盘固定网格 ====================
 
     private fun initKeyboardGridOnce() {
         gridKeyButtons.clear()
@@ -2501,7 +2974,7 @@ class PureInputMethodService : InputMethodService() {
         enterBtn.background = keyBg(t.accentBg, t.accentPressedBg, 6)
     }
 
-    // ==================== 13. 大屏离线语音面板 ====================
+    // ==================== 14. 大屏离线语音面板 ====================
 
     private fun buildVoicePanelOverlay() {
         voicePanelOverlay = LinearLayout(this).apply {
@@ -2661,7 +3134,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 14. 私密直输面板 ====================
+    // ==================== 15. 私密直输面板 ====================
 
     private fun buildPrivatePanelOverlay() {
         privatePanelOverlay = LinearLayout(this).apply {
@@ -2744,7 +3217,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 15. 退格键三段加速连删 ====================
+    // ==================== 16. 退格键三段加速连删 ====================
 
     private fun stopDeleteRepeat() {
         isDeleteHeld = false
@@ -2813,13 +3286,16 @@ class PureInputMethodService : InputMethodService() {
                     isDeleteHeld = true
                     deleteRepeatCount = 0
                     performDeleteTick(repeatCount = 0, refreshPredictAfter = false)
+                    if (activePanel == BodyPanel.CURSOR_EDIT) refreshCursorPreview()
                     uiHandler.postDelayed(deleteRepeatRunnable, 320L)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     view.isPressed = false
                     stopDeleteRepeat()
-                    if (!isEmojiSearchMode && composingPinyin.isEmpty() && activePanel == BodyPanel.QWERTY) {
+                    if (activePanel == BodyPanel.CURSOR_EDIT) {
+                        refreshCursorPreview()
+                    } else if (!isEmojiSearchMode && composingPinyin.isEmpty() && activePanel == BodyPanel.QWERTY) {
                         refreshPredictionsAsync(null)
                     }
                     true
@@ -2829,7 +3305,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 16. 离线 SenseVoice 长句语音控制 ====================
+    // ==================== 17. 离线 SenseVoice 长句语音控制 ====================
 
     private fun handleQuickVoiceTap() {
         if (isSensitiveLocked) {
@@ -3047,7 +3523,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 17. 零闪烁拼音与 40+ 下文联想 ====================
+    // ==================== 18. 零闪烁拼音与 40+ 下文联想 ====================
 
     private fun updatePinyinCandidatesAsync() {
         val py = composingPinyin.toString()
@@ -3230,7 +3706,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // ==================== 18. 主键盘按键处理（支持表情搜索输入 + 大小写固定 + 严格无自动纠错） ====================
+    // ==================== 19. 主键盘按键处理 ====================
 
     private fun handleShiftClick() {
         val now = SystemClock.uptimeMillis()
@@ -3274,7 +3750,6 @@ class PureInputMethodService : InputMethodService() {
     private fun handleGridCharPress(row: Int, col: Int) {
         val key = letterRows[row][col]
 
-        // 表情搜索模式：直接把按键写入顶部搜索关键词并即时筛选全量表情
         if (isEmojiSearchMode) {
             if (emojiSearchQuery.length < 24) {
                 emojiSearchQuery.append(key)
@@ -3376,6 +3851,14 @@ class PureInputMethodService : InputMethodService() {
                 statusView.text = "● 熔断($sensitiveReason/$lang)"
                 statusView.setTextColor(Color.parseColor(t.statusWarnText))
             }
+            activePanel == BodyPanel.CURSOR_EDIT -> {
+                statusView.text = "● 精准光标(四向/按词/首尾/滑轨)"
+                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
+            }
+            activePanel == BodyPanel.TOOLBAR_CUSTOMIZE -> {
+                statusView.text = "● 自定义工具栏(当前${enabledToolbarIds.size}个图标)"
+                statusView.setTextColor(Color.parseColor(t.statusPinyinText))
+            }
             activePanel == BodyPanel.NUMPAD -> {
                 statusView.text = "● 数字九宫格$guardTag"
                 statusView.setTextColor(Color.parseColor(t.statusNormalText))
@@ -3413,7 +3896,7 @@ class PureInputMethodService : InputMethodService() {
         uiHandler.postDelayed(statusRestoreRunnable, 1900L)
     }
 
-    // ==================== 19. UI 工厂方法 ====================
+    // ==================== 20. UI 工厂方法 ====================
 
     private fun makeMiniPill(label: String, bgHex: String, onClick: () -> Unit): Button {
         return Button(this).apply {

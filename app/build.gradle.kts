@@ -11,15 +11,15 @@ android {
         applicationId = "com.local.pureime"
         minSdk = 26
         targetSdk = 34
-        versionCode = 8
-        versionName = "1.0.8"
+        versionCode = 9
+        versionName = "1.0.9"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
-    // 与 v1.0.6 / v1.0.7 完全一致的持久签名证书：直接覆盖升级，免卸载不丢数据
+    // 与 v1.0.6~v1.0.8 完全一致的持久签名证书：直接覆盖升级，免卸载不丢数据
     signingConfigs {
         create("release") {
             storeFile = file("keystore/tingxie-release.jks")

@@ -39,6 +39,7 @@ class MainActivity : Activity() {
 
     private lateinit var reportView: TextView
     private lateinit var dictInfoView: TextView
+    private lateinit var toolbarConfigContainer: LinearLayout
     private lateinit var phrasesListContainer: LinearLayout
     private lateinit var phraseInput: EditText
     private lateinit var customDecoyInput: EditText
@@ -63,7 +64,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全功能版 v1.0.8"
+            text = "听写输入法 · 离线全功能版 v1.0.9"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -99,6 +100,61 @@ class MainActivity : Activity() {
         })
         root.addView(setupRow)
 
+        // 现场测试区（带多行文本预填，方便直接体验上下左右/按词/文首文尾/精准滑轨定位）
+        root.addView(sectionTitle("现场验收（四向精准光标 / 自定义工具栏＋ / 翻译 / 加密剪贴板）"))
+        root.addView(EditText(this).apply {
+            setText("第一行：测试听写输入法精准光标上下左右移动。\n第二行：支持按词移动光标、跳到文首文尾，还能拖动滑轨精确定位插入位置。")
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            background = cardBg("#1C2028")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        })
+        root.addView(EditText(this).apply {
+            hint = "数字测试框：自动弹出九宫格数字键盘"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_NUMBER
+            background = cardBg("#1C2028")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        })
+        root.addView(EditText(this).apply {
+            hint = "密码测试框：立即触发红色安全熔断"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            background = cardBg("#1C2028")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        })
+
+        // 自定义工具栏图标管理（同步键盘顶栏“＋”按钮）
+        root.addView(sectionTitle("自定义工具栏图标（点击勾选放入/移出顶部工具栏，键盘里点“＋”也能随时改）"))
+        toolbarConfigContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        root.addView(toolbarConfigContainer)
+        root.addView(makeActionButton("恢复工具栏默认图标", "#374151", 0f) {
+            val cur = CryptoStore.loadSettings(this)
+            CryptoStore.saveSettings(this, cur.copy(toolbarIds = ToolbarCatalog.DEFAULT_IDS))
+            refreshToolbarConfigUi()
+            Toast.makeText(this, "工具栏已恢复默认图标（数字/表情/光标/翻译/剪贴板/语音）", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(38)
+            ).apply { topMargin = dp(6) }
+        })
+        refreshToolbarConfigUi()
+
         // 7 色皮肤
         root.addView(sectionTitle("键盘皮肤（7 色可选）"))
         val skinRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -131,40 +187,6 @@ class MainActivity : Activity() {
         root.addView(skinRow1)
         root.addView(skinRow2)
         refreshThemeSwatches()
-
-        // 现场测试区
-        root.addView(sectionTitle("现场验收（全表情+搜索 / 6语种翻译 / 加密剪贴板+虚假占位 / 数字键盘）"))
-        root.addView(EditText(this).apply {
-            hint = "普通测试框：点笑脸搜表情、点“翻译”离线译6语、点“剪贴板”安全复制与伪装"
-            setHintTextColor(Color.parseColor("#6B7280"))
-            setTextColor(Color.WHITE)
-            background = cardBg("#1C2028")
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        })
-        root.addView(EditText(this).apply {
-            hint = "数字测试框：自动弹出九宫格数字键盘"
-            setHintTextColor(Color.parseColor("#6B7280"))
-            setTextColor(Color.WHITE)
-            inputType = InputType.TYPE_CLASS_NUMBER
-            background = cardBg("#1C2028")
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        })
-        root.addView(EditText(this).apply {
-            hint = "密码测试框：立即触发红色安全熔断"
-            setHintTextColor(Color.parseColor("#6B7280"))
-            setTextColor(Color.WHITE)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            background = cardBg("#1C2028")
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-        })
 
         // 加密剪贴板与虚假读取保护设置
         val settings = CryptoStore.loadSettings(this)
@@ -251,7 +273,6 @@ class MainActivity : Activity() {
         }
         root.addView(voiceReplaceCheck)
 
-        // 可选手动语音替换表
         root.addView(sectionTitle("可选：手动语音词替换表（每行 旧词=新词）"))
         voiceReplaceInput = EditText(this).apply {
             hint = "例如：\n讯飞=讯飞"
@@ -275,7 +296,6 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         })
 
-        // 自定义下文联想扩展
         root.addView(sectionTitle("自定义下文联想置顶（每行 前词=词1,词2,词3）"))
         customPredictInput = EditText(this).apply {
             hint = "例如：\n怎么了=宝宝,老婆,媳妇,小可爱,姐姐"
@@ -299,7 +319,6 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(6) }
         })
 
-        // 私有直输短语
         root.addView(sectionTitle("私有直输短语（AES-GCM 本地加密，commitText 上屏）"))
         val addRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -334,7 +353,6 @@ class MainActivity : Activity() {
         root.addView(phrasesListContainer)
         refreshPhrasesList()
 
-        // 敏感应用黑名单
         root.addView(sectionTitle("敏感应用熔断黑名单（每行一个包名）"))
         blacklistInput = EditText(this).apply {
             setText(CryptoStore.loadBlacklist(this@MainActivity).joinToString("\n"))
@@ -393,6 +411,69 @@ class MainActivity : Activity() {
         super.onResume()
         refreshSecurityReport()
         refreshThemeSwatches()
+        refreshToolbarConfigUi()
+    }
+
+    private fun refreshToolbarConfigUi() {
+        toolbarConfigContainer.removeAllViews()
+        val enabled = CryptoStore.loadSettings(this).toolbarIds.toMutableList()
+
+        // 3 列紧凑网格展示 11 个可放入工具栏的图标开关
+        val cols = 3
+        var i = 0
+        while (i < ToolbarCatalog.ALL.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(5) }
+            }
+            for (c in 0 until cols) {
+                val idx = i + c
+                if (idx < ToolbarCatalog.ALL.size) {
+                    val tool = ToolbarCatalog.ALL[idx]
+                    val active = tool.id in enabled
+                    val btn = Button(this).apply {
+                        text = if (active) "✓ ${tool.label}" else "＋ ${tool.label}"
+                        isAllCaps = false
+                        textSize = 11.5f
+                        setTextColor(Color.WHITE)
+                        background = cardBg(if (active) "#1D4ED8" else "#232834")
+                        minWidth = 0
+                        minimumWidth = 0
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                            setMargins(dp(2), 0, dp(2), 0)
+                        }
+                        setOnClickListener {
+                            val cur = CryptoStore.loadSettings(this@MainActivity)
+                            val list = cur.toolbarIds.toMutableList()
+                            if (tool.id in list) {
+                                if (list.size <= 1) {
+                                    Toast.makeText(this@MainActivity, "工具栏至少保留 1 个图标", Toast.LENGTH_SHORT).show()
+                                    return@setOnClickListener
+                                }
+                                list.remove(tool.id)
+                            } else {
+                                list.add(tool.id)
+                            }
+                            CryptoStore.saveSettings(this@MainActivity, cur.copy(toolbarIds = list))
+                            refreshToolbarConfigUi()
+                        }
+                    }
+                    row.addView(btn)
+                } else {
+                    row.addView(LinearLayout(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                            setMargins(dp(2), 0, dp(2), 0)
+                        }
+                    })
+                }
+            }
+            toolbarConfigContainer.addView(row)
+            i += cols
+        }
     }
 
     private fun refreshThemeSwatches() {
@@ -481,7 +562,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6/v1.0.7 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.8 一致，直接覆盖升级免卸载")
         }
     }
 

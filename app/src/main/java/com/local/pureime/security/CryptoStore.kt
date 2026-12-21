@@ -3,6 +3,7 @@ package com.local.pureime.security
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import com.local.pureime.ui.ToolbarCatalog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -101,13 +102,25 @@ object CryptoStore {
         val decoyClipboardGuard: Boolean = true,
         val customDecoyText: String = "",
         val transSrcLang: String = "zh-CN",
-        val transDstLang: String = "en"
+        val transDstLang: String = "en",
+        val toolbarIds: List<String> = ToolbarCatalog.DEFAULT_IDS
     )
 
     fun loadSettings(context: Context): ImeSettings {
         val json = readAndDecryptBlob(context, FILE_SETTINGS) ?: return ImeSettings()
         return try {
             val obj = JSONObject(json)
+            val tbArr = obj.optJSONArray("toolbarIds")
+            val parsedToolbar = if (tbArr != null && tbArr.length() > 0) {
+                val list = ArrayList<String>(tbArr.length())
+                for (i in 0 until tbArr.length()) {
+                    val item = tbArr.optString(i, "")
+                    if (item.isNotEmpty()) list.add(item)
+                }
+                ToolbarCatalog.sanitize(list)
+            } else {
+                ToolbarCatalog.DEFAULT_IDS
+            }
             ImeSettings(
                 voiceAutoStopOnSilence = obj.optBoolean("voiceAutoStopOnSilence", false),
                 enableVoiceReplaceRules = obj.optBoolean("enableVoiceReplaceRules", false),
@@ -115,7 +128,8 @@ object CryptoStore {
                 decoyClipboardGuard = obj.optBoolean("decoyClipboardGuard", true),
                 customDecoyText = obj.optString("customDecoyText", ""),
                 transSrcLang = obj.optString("transSrcLang", "zh-CN"),
-                transDstLang = obj.optString("transDstLang", "en")
+                transDstLang = obj.optString("transDstLang", "en"),
+                toolbarIds = parsedToolbar
             )
         } catch (_: Exception) {
             ImeSettings()
@@ -123,6 +137,8 @@ object CryptoStore {
     }
 
     fun saveSettings(context: Context, settings: ImeSettings) {
+        val tbArr = JSONArray()
+        ToolbarCatalog.sanitize(settings.toolbarIds).forEach { tbArr.put(it) }
         val obj = JSONObject().apply {
             put("voiceAutoStopOnSilence", settings.voiceAutoStopOnSilence)
             put("enableVoiceReplaceRules", settings.enableVoiceReplaceRules)
@@ -131,6 +147,7 @@ object CryptoStore {
             put("customDecoyText", settings.customDecoyText)
             put("transSrcLang", settings.transSrcLang)
             put("transDstLang", settings.transDstLang)
+            put("toolbarIds", tbArr)
         }
         encryptAndWriteBlob(context, FILE_SETTINGS, obj.toString())
     }
