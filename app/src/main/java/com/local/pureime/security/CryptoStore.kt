@@ -27,6 +27,7 @@ object CryptoStore {
     private const val FILE_USER_BIGRAM = "user_bigram_freq.enc"
     private const val FILE_SETTINGS = "ime_settings.enc"
     private const val FILE_RECENT_EMOJIS = "recent_emojis.enc"
+    private const val FILE_RECENT_SYMBOLS = "recent_symbols.enc"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -176,6 +177,29 @@ object CryptoStore {
         val arr = JSONArray()
         trimmed.forEach { arr.put(it) }
         encryptAndWriteBlob(context, FILE_RECENT_EMOJIS, arr.toString())
+    }
+
+    fun loadRecentSymbols(context: Context): MutableList<String> {
+        val json = readAndDecryptBlob(context, FILE_RECENT_SYMBOLS) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(json)
+            MutableList(arr.length()) { i -> arr.optString(i, "") }
+                .filter { it.isNotEmpty() }
+                .toMutableList()
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun recordRecentSymbol(context: Context, sym: String) {
+        if (sym.isEmpty()) return
+        val list = loadRecentSymbols(context)
+        list.remove(sym)
+        list.add(0, sym)
+        val trimmed = if (list.size > 40) list.subList(0, 40) else list
+        val arr = JSONArray()
+        trimmed.forEach { arr.put(it) }
+        encryptAndWriteBlob(context, FILE_RECENT_SYMBOLS, arr.toString())
     }
 
     fun loadPhrases(context: Context): MutableList<String> {

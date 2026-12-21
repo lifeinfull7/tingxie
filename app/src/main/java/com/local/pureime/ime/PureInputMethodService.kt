@@ -181,6 +181,16 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var statusView: TextView
     private lateinit var statusStopVoiceBtn: Button
 
+    // 谷歌风格表情搜索顶栏 + 独立匹配表情结果条（仅在搜索表情时显示）
+    private lateinit var emojiSearchHeaderRow: LinearLayout
+    private lateinit var emojiSearchBackBtn: Button
+    private lateinit var emojiSearchPillBox: LinearLayout
+    private lateinit var emojiSearchQueryText: TextView
+    private lateinit var emojiSearchClearBtn: Button
+    private lateinit var emojiSearchResultBar: HorizontalScrollView
+    private lateinit var emojiSearchResultContainer: LinearLayout
+    private val emojiSearchResultPool = ArrayList<TextView>(CANDIDATE_POOL_SIZE)
+
     // 3. 固定高度主体区 FrameLayout
     private lateinit var bodyStack: FrameLayout
     private lateinit var keyboardRowsContainer: LinearLayout
@@ -215,12 +225,23 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var numpadDelBtn: Button
     private lateinit var numpadEnterBtn: Button
 
-    // 符号扩展面板
+    // 小企鹅风格符号面板（8大分类标签 + 1?#默认3行 + 底部 ABC/,/1234/空格/./圆形回车）
     private lateinit var symbolPanelOverlay: LinearLayout
-    private val symbolKeyBtns = ArrayList<Button>()
-    private val symbolFuncBtns = ArrayList<Button>()
-    private lateinit var symbolDelBtn: Button
-    private lateinit var symbolEnterBtn: Button
+    private lateinit var symbolTabBar: LinearLayout
+    private val symbolTabBtns = ArrayList<Pair<Int, TextView>>()
+    private val symbolTabUnderlines = ArrayList<View>()
+    private lateinit var symbolPrimaryGrid: LinearLayout
+    private val symbolPrimaryKeyBtns = ArrayList<Button>()
+    private lateinit var symbolPrimaryDelBtn: Button
+    private lateinit var symbolCategoryScroll: ScrollView
+    private lateinit var symbolCategoryGrid: LinearLayout
+    private lateinit var symbolBottomAbcBtn: Button
+    private lateinit var symbolBottomCommaBtn: Button
+    private lateinit var symbolBottomNumBtn: Button
+    private lateinit var symbolBottomSpaceBtn: Button
+    private lateinit var symbolBottomPeriodBtn: Button
+    private lateinit var symbolBottomEnterBtn: Button
+    private var selectedSymbolTab: Int = 1 // 默认选中 1?#
 
     // 4x3 图标+文字标签宫格功能中心（点击第一个四格图标直接弹出，含“定制工具栏”）
     private lateinit var moreToolsOverlay: LinearLayout
@@ -242,9 +263,11 @@ class PureInputMethodService : InputMethodService() {
     private var emojiListRows: List<EmojiListRow> = emptyList()
     private lateinit var emojiListAdapter: BaseAdapter
     private lateinit var emojiBottomBackBtn: Button
-    private lateinit var emojiBottomInfoText: TextView
+    private lateinit var emojiModeEmojiBtn: Button
+    private lateinit var emojiModeKaomojiBtn: Button
     private lateinit var emojiDelBtn: Button
     private var selectedEmojiCategory = EmojiEngine.CAT_RECENT
+    private var isKaomojiSubMode = false
 
     // 离线 6 语种翻译面板
     private lateinit var translateOverlay: LinearLayout
@@ -286,10 +309,19 @@ class PureInputMethodService : InputMethodService() {
     private val cursorFuncBtns = ArrayList<Button>()
     private lateinit var cursorBackBtn: Button
     private lateinit var cursorDelBtn: Button
-    private lateinit var cursorTrackpadView: TextView
+    private lateinit var cursorGestureTileBtn: Button
+    private lateinit var cursorGesturePadView: CursorGesturePadView
     private var isCursorSelectMode = false
-    private var trackpadLastX = 0f
-    private var trackpadCarryPx = 0f
+    private var isGestureSlideActive = false
+    private var gestureDownRawX = 0f
+    private var gestureDownRawY = 0f
+    private var gestureLastRawX = 0f
+    private var gestureLastRawY = 0f
+    private var gestureCarryX = 0f
+    private var gestureCarryY = 0f
+    private val gestureLongPressRunnable = Runnable {
+        activateCursorGesturePad(gestureDownRawX, gestureDownRawY)
+    }
 
     // 7 色皮肤面板
     private lateinit var skinPanelOverlay: LinearLayout
@@ -394,10 +426,57 @@ class PureInputMethodService : InputMethodService() {
         listOf("SHIFT", "z", "x", "c", "v", "b", "n", "m", "DEL")
     )
 
-    private val symbolPanelRows = listOf(
-        listOf("，", "。", "？", "！", "、", "：", "；", "“", "”"),
-        listOf("（", "）", "【", "】", "《", "》", "~", "…", "·"),
-        listOf("_", "*", "#", "&", "$", "￥", "=", "+", ":")
+    private val fcitxSymbolTabs: List<Pair<Int, String>> = listOf(
+        0 to "🕒",
+        1 to "1?#",
+        2 to "( )",
+        3 to "→",
+        4 to "±×÷",
+        5 to "①",
+        6 to "◇",
+        7 to "[全]"
+    )
+
+    private val fcitxSymbolCategories: Map<Int, List<String>> = mapOf(
+        2 to listOf(
+            "(", ")", "[", "]", "{", "}", "<", ">", "（", "）",
+            "【", "】", "《", "》", "「", "」", "『", "』", "“", "”",
+            "‘", "’", "〔", "〕", "〈", "〉", "〖", "〗", "«", "»"
+        ),
+        3 to listOf(
+            "←", "↑", "→", "↓", "↔", "↕", "↖", "↗", "↘", "↙",
+            "⇐", "⇑", "⇒", "⇓", "⇔", "➔", "➜", "➝", "➞", "➡",
+            "⬅", "⬆", "⬇", "↩", "↪", "↻", "↺", "⇄", "⇅", "⇪"
+        ),
+        4 to listOf(
+            "+", "-", "×", "÷", "±", "=", "≠", "≈", "≡", "%",
+            "‰", "<", ">", "≤", "≥", "∞", "√", "∑", "∏", "∫",
+            "∂", "∠", "°", "′", "″", "∵", "∴", "⊥", "∥", "∈"
+        ),
+        5 to listOf(
+            "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+            "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
+            "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ",
+            "一", "二", "三", "四", "五", "六", "七", "八", "九", "十"
+        ),
+        6 to listOf(
+            "★", "☆", "●", "○", "◆", "◇", "■", "□", "▲", "△",
+            "▼", "▽", "◎", "※", "☀", "☁", "☂", "☃", "♠", "♥",
+            "♣", "♦", "♪", "♫", "✓", "✔", "✕", "✖", "§", "¶",
+            "©", "®", "™", "℃", "℉", "￥", "€", "£", "¥", "¢"
+        ),
+        7 to listOf(
+            "，", "。", "、", "；", "：", "？", "！", "“", "”", "‘",
+            "’", "（", "）", "【", "】", "《", "》", "——", "……", "·",
+            "～", "￥", "＠", "＃", "％", "＆", "＊", "－", "＋", "＝"
+        )
+    )
+
+    private val offlineKaomojiList = listOf(
+        ":-)", "^_^", "(◕‿◕)", "(｡･ω･｡)", "(≧▽≦)", "(*^▽^*)",
+        "(•‿•)", "(｡•̀ᴗ-)✧", "(づ｡◕‿‿◕｡)づ", "(っ´▽`)っ", "(´･ω･`)", "(╥_╥)",
+        "(T_T)", "(；´д｀)", "(⊙_⊙)", "(¬_¬)", "(￣▽￣)", "(‾◡◝)",
+        "¯\\_(ツ)_/¯", "(╯°□°）╯︵ ┻━┻", "┬─┬ノ( º _ ºノ)", "(ง •̀_•́)ง", "(｡ì _ í｡)", "٩(ˊᗜˋ*)و"
     )
 
     override fun onCreate() {
@@ -453,10 +532,14 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 单行固定高度顶部栏（工具栏 / 候选词条 / 瞬时录音提示合一，彻底移除多余状态栏）
+        // 1. 单行固定高度顶部栏（工具栏 / 候选词条 / 谷歌式表情搜索框 / 瞬时录音提示合一）
         buildIconToolbar()
         buildCandidateAndStatusBar()
         rootContainer.addView(topBarFrame)
+
+        // 1.5 谷歌风格表情搜索结果横条（仅点击表情🔍搜索时显示，平时 GONE 零占位）
+        buildEmojiSearchResultBar()
+        rootContainer.addView(emojiSearchResultBar)
 
         // 2. 固定高度主体区 FrameLayout（严格锁死高度，杜绝滚动面板撑满全屏）
         bodyStack = FrameLayout(this).apply {
@@ -511,6 +594,16 @@ class PureInputMethodService : InputMethodService() {
 
         buildVoicePanelOverlay()
         bodyStack.addView(voicePanelOverlay)
+
+        // 全键盘手写式 2D 光标滑控画布（置顶覆盖整个主体区，长按滑控小图块时激活）
+        cursorGesturePadView = CursorGesturePadView(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        bodyStack.addView(cursorGesturePadView)
 
         rootContainer.addView(bodyStack)
 
@@ -1698,6 +1791,127 @@ class PureInputMethodService : InputMethodService() {
         transientStatusRow.addView(statusView)
         transientStatusRow.addView(statusStopVoiceBtn)
         topBarFrame.addView(transientStatusRow)
+
+        // 层 4：谷歌风格表情搜索输入栏（圆形← + 圆角搜索胶囊 🔍 关键词 + ✕ 清除）
+        emojiSearchHeaderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setPadding(dp(4), dp(3), dp(6), dp(3))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        emojiSearchBackBtn = Button(this).apply {
+            text = "←"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(currentTheme.keyText))
+            background = keyBg(currentTheme.keyNormalBg, currentTheme.keyPressedBg, 17)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(6) }
+            setOnClickListener {
+                exitEmojiSearchMode(showIdle = false)
+                showBodyPanel(BodyPanel.EMOJI)
+            }
+        }
+
+        emojiSearchPillBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(currentTheme.keyNormalBg, 17)
+            setPadding(dp(10), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
+        }
+
+        emojiSearchQueryText = TextView(this).apply {
+            text = "🔍 搜索表情符号"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
+            setTextColor(Color.parseColor(currentTheme.idleHintText))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        emojiSearchClearBtn = Button(this).apply {
+            text = "✕"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(currentTheme.idleHintText))
+            background = keyBg(currentTheme.keyNormalBg, currentTheme.keyPressedBg, 14)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28))
+            setOnClickListener {
+                if (emojiSearchQuery.isNotEmpty()) {
+                    emojiSearchQuery.clear()
+                    emojiSearchTopZh = ""
+                    updateEmojiSearchResultsAsync()
+                } else {
+                    exitEmojiSearchMode(showIdle = true)
+                }
+            }
+        }
+
+        emojiSearchPillBox.addView(emojiSearchQueryText)
+        emojiSearchPillBox.addView(emojiSearchClearBtn)
+        emojiSearchHeaderRow.addView(emojiSearchBackBtn)
+        emojiSearchHeaderRow.addView(emojiSearchPillBox)
+        topBarFrame.addView(emojiSearchHeaderRow)
+    }
+
+    private fun buildEmojiSearchResultBar() {
+        emojiSearchResultContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        emojiSearchResultPool.clear()
+        for (i in 0 until CANDIDATE_POOL_SIZE) {
+            val idx = i
+            val tv = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22f)
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                visibility = View.GONE
+                background = keyBg(currentTheme.candidateBarBg, currentTheme.keyPressedBg, 8)
+                layoutParams = LinearLayout.LayoutParams(dp(38), dp(34)).apply {
+                    setMargins(dp(2), 0, dp(2), 0)
+                }
+                setOnClickListener {
+                    if (idx in activeEmojiSearchResults.indices) {
+                        commitEmojiAndRecord(activeEmojiSearchResults[idx].emoji)
+                    }
+                }
+            }
+            emojiSearchResultPool.add(tv)
+            emojiSearchResultContainer.addView(tv)
+        }
+
+        emojiSearchResultBar = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(38)
+            ).apply { bottomMargin = dp(2) }
+            addView(emojiSearchResultContainer)
+        }
     }
 
     private fun initCandidatePool() {
@@ -1838,8 +2052,11 @@ class PureInputMethodService : InputMethodService() {
         } else {
             stopCursorRepeat()
         }
+        if (panel == BodyPanel.SYMBOL) {
+            selectSymbolTab(selectedSymbolTab)
+        }
         if (panel == BodyPanel.EMOJI) {
-            renderEmojiCategory(selectedEmojiCategory)
+            if (isKaomojiSubMode) renderKaomojiList() else renderEmojiCategory(selectedEmojiCategory)
         }
         if (panel == BodyPanel.SKIN) {
             refreshSkinPanelButtons()
@@ -2009,22 +2226,38 @@ class PureInputMethodService : InputMethodService() {
         row3.addView(cursorDelBtn)
         cursorEditOverlay.addView(row3)
 
-        // Row 4: 纤薄触控定位滑轨
-        cursorTrackpadView = TextView(this).apply {
-            text = "◀  左右滑动滑轨 · 精准定位  ▶"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-            includeFontPadding = false
+        // Row 4: 居中紧凑小图块「长按滑控」（长按不松手即弹出全键盘手写式上下左右自由滑控画布）
+        val row4 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setTextColor(Color.parseColor(currentTheme.funcKeyText))
-            background = keyBg(currentTheme.funcKeyBg, currentTheme.accentBg, 6)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 0.78f
-            ).apply { setMargins(dp(2), dp(3), dp(2), dp(1)) }
+            ).apply { topMargin = dp(2) }
         }
-        attachPrecisionTrackpadTouch(cursorTrackpadView)
-        cursorEditOverlay.addView(cursorTrackpadView)
+        cursorGestureTileBtn = Button(this).apply {
+            text = "长按滑控"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(currentTheme.keyText))
+            background = keyBg(currentTheme.keyNormalBg, currentTheme.accentBg, 8)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(dp(16), 0, dp(16), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(106), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                setMargins(dp(2), dp(1), dp(2), dp(1))
+            }
+        }
+        attachFreeSlideTileTouch(cursorGestureTileBtn)
+        row4.addView(cursorGestureTileBtn)
+        cursorEditOverlay.addView(row4)
     }
 
     private fun makeCompactCursorBtn(
@@ -2101,6 +2334,8 @@ class PureInputMethodService : InputMethodService() {
     private fun stopCursorRepeat() {
         repeatCursorAction = CursorAction.NONE
         uiHandler.removeCallbacks(cursorRepeatRunnable)
+        uiHandler.removeCallbacks(gestureLongPressRunnable)
+        deactivateCursorGesturePad()
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -2126,40 +2361,135 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
+    private fun activateCursorGesturePad(rawX: Float, rawY: Float) {
+        if (isGestureSlideActive || !::cursorGesturePadView.isInitialized) return
+        isGestureSlideActive = true
+        gestureLastRawX = rawX
+        gestureLastRawY = rawY
+        gestureCarryX = 0f
+        gestureCarryY = 0f
+
+        val loc = IntArray(2)
+        bodyStack.getLocationOnScreen(loc)
+        val localX = (rawX - loc[0]).coerceIn(0f, bodyStack.width.toFloat().coerceAtLeast(1f))
+        val localY = (rawY - loc[1]).coerceIn(0f, bodyStack.height.toFloat().coerceAtLeast(1f))
+
+        cursorGesturePadView.visibility = View.VISIBLE
+        cursorGesturePadView.bringToFront()
+        cursorGesturePadView.startStroke(localX, localY)
+        updateGesturePadPreview()
+    }
+
+    private fun deactivateCursorGesturePad() {
+        isGestureSlideActive = false
+        gestureCarryX = 0f
+        gestureCarryY = 0f
+        if (::cursorGesturePadView.isInitialized) {
+            cursorGesturePadView.clearStroke()
+            cursorGesturePadView.visibility = View.GONE
+        }
+    }
+
+    private fun updateGesturePadPreview() {
+        if (!::cursorGesturePadView.isInitialized || !isGestureSlideActive) return
+        val snap = CursorController.readSnapshot(currentInputConnection)
+        val posInfo = when {
+            snap.selectedLen > 0 -> "已选${snap.selectedLen}字"
+            snap.totalLen >= 0 -> "${snap.cursorPos}/${snap.totalLen}"
+            else -> "滑控中"
+        }
+        val text = "[$posInfo]  ${snap.beforeSnippet}▎${snap.afterSnippet}"
+        cursorGesturePadView.updatePreview(text)
+        if (::cursorPreviewText.isInitialized) {
+            cursorPreviewText.text = text
+        }
+    }
+
+    /**
+     * 小图块长按触发全键盘手写式 2D 自由滑控：
+     * 手指长按不松手（或按住拖动）后，全键盘变为 2D 笔迹画布，上下左右滑动均可精准移动光标，松手即退。
+     */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachPrecisionTrackpadTouch(trackpad: TextView) {
-        val stepPx = maxOf(10f, dp(11).toFloat())
-        var movedDuringTouch = false
-        trackpad.setOnTouchListener { view, event ->
+    private fun attachFreeSlideTileTouch(tile: Button) {
+        val stepX = maxOf(10f, dp(11).toFloat())
+        val stepY = maxOf(18f, dp(22).toFloat())
+        val dragTriggerDist = dp(8).toFloat()
+        val stackLoc = IntArray(2)
+
+        tile.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     view.isPressed = true
-                    trackpadLastX = event.x
-                    trackpadCarryPx = 0f
-                    movedDuringTouch = false
+                    uiHandler.removeCallbacks(gestureLongPressRunnable)
+                    gestureDownRawX = event.rawX
+                    gestureDownRawY = event.rawY
+                    gestureLastRawX = event.rawX
+                    gestureLastRawY = event.rawY
+                    gestureCarryX = 0f
+                    gestureCarryY = 0f
+                    isGestureSlideActive = false
+                    // 长按 160ms 自动进入全键盘 2D 滑控模式
+                    uiHandler.postDelayed(gestureLongPressRunnable, 160L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.x - trackpadLastX
-                    trackpadLastX = event.x
-                    trackpadCarryPx += dx
-                    val steps = (trackpadCarryPx / stepPx).toInt()
-                    if (steps != 0) {
-                        movedDuringTouch = true
-                        trackpadCarryPx -= steps * stepPx
-                        CursorController.moveHorizontal(currentInputConnection, steps, isCursorSelectMode)
-                        refreshCursorPreview()
+                    if (!isGestureSlideActive) {
+                        val moved = kotlin.math.hypot(
+                            (event.rawX - gestureDownRawX).toDouble(),
+                            (event.rawY - gestureDownRawY).toDouble()
+                        )
+                        if (moved >= dragTriggerDist) {
+                            uiHandler.removeCallbacks(gestureLongPressRunnable)
+                            activateCursorGesturePad(event.rawX, event.rawY)
+                        }
+                    }
+                    if (isGestureSlideActive) {
+                        val dx = event.rawX - gestureLastRawX
+                        val dy = event.rawY - gestureLastRawY
+                        gestureLastRawX = event.rawX
+                        gestureLastRawY = event.rawY
+
+                        bodyStack.getLocationOnScreen(stackLoc)
+                        val localX = (event.rawX - stackLoc[0]).coerceIn(0f, bodyStack.width.toFloat().coerceAtLeast(1f))
+                        val localY = (event.rawY - stackLoc[1]).coerceIn(0f, bodyStack.height.toFloat().coerceAtLeast(1f))
+                        cursorGesturePadView.moveStroke(localX, localY)
+
+                        gestureCarryX += dx
+                        gestureCarryY += dy
+
+                        var movedCursor = false
+                        val stepsX = (gestureCarryX / stepX).toInt()
+                        if (stepsX != 0) {
+                            gestureCarryX -= stepsX * stepX
+                            CursorController.moveHorizontal(currentInputConnection, stepsX, isCursorSelectMode)
+                            movedCursor = true
+                        }
+                        val stepsY = (gestureCarryY / stepY).toInt()
+                        if (stepsY != 0) {
+                            gestureCarryY -= stepsY * stepY
+                            val down = stepsY > 0
+                            val countY = kotlin.math.abs(stepsY)
+                            for (i in 0 until countY) {
+                                CursorController.moveVertical(currentInputConnection, down = down, selectMode = isCursorSelectMode)
+                            }
+                            movedCursor = true
+                        }
+                        if (movedCursor) {
+                            updateGesturePadPreview()
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     view.isPressed = false
-                    if (!movedDuringTouch && event.actionMasked == MotionEvent.ACTION_UP && view.width > 0) {
-                        val dir = if (event.x < view.width / 2f) -1 else 1
-                        CursorController.moveHorizontal(currentInputConnection, dir, isCursorSelectMode)
+                    uiHandler.removeCallbacks(gestureLongPressRunnable)
+                    val wasActive = isGestureSlideActive
+                    deactivateCursorGesturePad()
+                    if (wasActive) {
                         refreshCursorPreview()
+                    } else if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        flashStatus("长按「长按滑控」不松手，可在键盘内上下左右自由滑动光标", currentTheme.statusPinyinText)
                     }
-                    trackpadCarryPx = 0f
                     true
                 }
                 else -> false
@@ -2205,15 +2535,19 @@ class PureInputMethodService : InputMethodService() {
         }
 
         emojiSearchTriggerBtn = Button(this).apply {
-            text = "🔍 搜索"
-            textSize = 12f
+            text = "🔍  搜索"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
             isAllCaps = false
-            setTextColor(Color.parseColor(currentTheme.keyText))
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setTextColor(Color.parseColor(currentTheme.idleHintText))
             background = keyBg(currentTheme.keyNormalBg, currentTheme.keyPressedBg, 16)
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(10), 0, dp(10), 0)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
+            setPadding(dp(12), 0, dp(14), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(92), dp(30)).apply {
                 marginEnd = dp(4)
             }
             setOnClickListener { enterEmojiSearchMode() }
@@ -2300,17 +2634,26 @@ class PureInputMethodService : InputMethodService() {
                         }
                         val bgNormal = currentTheme.overlayBg
                         val bgPressed = currentTheme.keyPressedBg
+                        val isKaomojiRow = isKaomojiSubMode
+                        val visibleSlots = if (isKaomojiRow) 3 else 8
                         for (c in 0 until 8) {
                             val cell = row.getChildAt(c) as TextView
-                            if (c < item.emojis.size) {
-                                val em = item.emojis[c]
-                                cell.text = em
-                                cell.visibility = View.VISIBLE
-                                cell.background = keyBg(bgNormal, bgPressed, 6)
-                                cell.setOnClickListener { commitEmojiAndRecord(em) }
+                            if (c < visibleSlots) {
+                                if (c < item.emojis.size) {
+                                    val em = item.emojis[c]
+                                    cell.text = em
+                                    cell.setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (isKaomojiRow) 12.5f else 20f)
+                                    cell.setTextColor(Color.parseColor(currentTheme.keyText))
+                                    cell.visibility = View.VISIBLE
+                                    cell.background = keyBg(bgNormal, bgPressed, 6)
+                                    cell.setOnClickListener { commitEmojiAndRecord(em) }
+                                } else {
+                                    cell.text = ""
+                                    cell.visibility = View.INVISIBLE
+                                    cell.setOnClickListener(null)
+                                }
                             } else {
-                                cell.text = ""
-                                cell.visibility = View.INVISIBLE
+                                cell.visibility = View.GONE
                                 cell.setOnClickListener(null)
                             }
                         }
@@ -2338,27 +2681,36 @@ class PureInputMethodService : InputMethodService() {
         emojiBottomBackBtn = makeCompactCursorBtn("返回", 11.5f, true) {
             showBodyPanel(BodyPanel.QWERTY)
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.3f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
         }
-        emojiBottomInfoText = TextView(this).apply {
-            text = "最近 + 全部表情 · 点🔍可搜"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor(currentTheme.idleHintText))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3.2f)
+        emojiModeEmojiBtn = makeCompactCursorBtn("😊 表情", 11.5f, false) {
+            isKaomojiSubMode = false
+            renderEmojiCategory(selectedEmojiCategory)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.5f).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
+        }
+        emojiModeKaomojiBtn = makeCompactCursorBtn(":-) 颜文字", 11.5f, false) {
+            isKaomojiSubMode = true
+            renderKaomojiList()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.5f).apply {
+                setMargins(dp(2), 0, dp(2), 0)
+            }
         }
         emojiDelBtn = makeCompactCursorBtn("⌫", 14.5f, true, onClick = null).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.2f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1.1f).apply {
                 setMargins(dp(2), 0, dp(2), 0)
             }
         }
         attachRepeatDeleteTouch(emojiDelBtn)
 
         bottomRow.addView(emojiBottomBackBtn)
-        bottomRow.addView(emojiBottomInfoText)
+        bottomRow.addView(emojiModeEmojiBtn)
+        bottomRow.addView(emojiModeKaomojiBtn)
         bottomRow.addView(emojiDelBtn)
         emojiPanelOverlay.addView(bottomRow)
     }
@@ -2384,9 +2736,36 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
+    private fun refreshEmojiBottomModeButtons() {
+        if (!::emojiModeEmojiBtn.isInitialized) return
+        val t = currentTheme
+        emojiModeEmojiBtn.setTextColor(Color.parseColor(if (!isKaomojiSubMode) t.accentText else t.funcKeyText))
+        emojiModeEmojiBtn.background = keyBg(if (!isKaomojiSubMode) t.accentBg else t.funcKeyBg, t.accentPressedBg, 6)
+        emojiModeKaomojiBtn.setTextColor(Color.parseColor(if (isKaomojiSubMode) t.accentText else t.funcKeyText))
+        emojiModeKaomojiBtn.background = keyBg(if (isKaomojiSubMode) t.accentBg else t.funcKeyBg, t.accentPressedBg, 6)
+    }
+
+    private fun renderKaomojiList() {
+        isKaomojiSubMode = true
+        refreshEmojiBottomModeButtons()
+        val rows = ArrayList<EmojiListRow>()
+        rows.add(EmojiListRow.Header("颜文字 :-) (${offlineKaomojiList.size})"))
+        var i = 0
+        while (i < offlineKaomojiList.size) {
+            val end = minOf(i + 3, offlineKaomojiList.size)
+            rows.add(EmojiListRow.Cells(offlineKaomojiList.subList(i, end)))
+            i = end
+        }
+        emojiListRows = rows
+        emojiListAdapter.notifyDataSetChanged()
+        emojiListView.setSelection(0)
+    }
+
     private fun renderEmojiCategory(catId: Int) {
+        isKaomojiSubMode = false
         selectedEmojiCategory = catId
         refreshEmojiTabHighlights()
+        refreshEmojiBottomModeButtons()
 
         auxExecutor.execute {
             val rows = ArrayList<EmojiListRow>()
@@ -2410,11 +2789,10 @@ class PureInputMethodService : InputMethodService() {
             }
 
             uiHandler.post {
-                if (activePanel != BodyPanel.EMOJI || selectedEmojiCategory != catId) return@post
+                if (activePanel != BodyPanel.EMOJI || isKaomojiSubMode || selectedEmojiCategory != catId) return@post
                 emojiListRows = rows
                 emojiListAdapter.notifyDataSetChanged()
                 emojiListView.setSelection(0)
-                emojiBottomInfoText.text = "全量 $totalCount 个离线表情 · 点🔍可搜"
             }
         }
     }
@@ -2443,6 +2821,8 @@ class PureInputMethodService : InputMethodService() {
         emojiSearchQuery.clear()
         emojiSearchTopZh = ""
         activeEmojiSearchResults = emptyList()
+        if (::emojiSearchHeaderRow.isInitialized) emojiSearchHeaderRow.visibility = View.GONE
+        if (::emojiSearchResultBar.isInitialized) emojiSearchResultBar.visibility = View.GONE
         updateToolbarIconTints()
         if (showIdle) showIdleStatusView()
     }
@@ -2476,34 +2856,33 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun renderEmojiSearchBarInPlace(query: String, matches: List<EmojiEntry>) {
+        val t = currentTheme
         iconToolbar.visibility = View.GONE
         transientStatusRow.visibility = View.GONE
-        candidateRowWrapper.visibility = View.VISIBLE
-        candBackToToolbarBtn.visibility = View.GONE
-        candidateExpandBtn.visibility = View.GONE
-        candidateScroll.scrollTo(0, 0)
+        candidateRowWrapper.visibility = View.GONE
+        emojiSearchHeaderRow.visibility = View.VISIBLE
+        emojiSearchResultBar.visibility = View.VISIBLE
+        emojiSearchResultBar.scrollTo(0, 0)
 
-        val exitChip = candidatePool[0]
-        exitChip.text = when {
-            query.isEmpty() -> "✕ 搜表情(输拼音/英/数)"
-            emojiSearchTopZh.isNotEmpty() -> "✕ 搜:$query($emojiSearchTopZh)"
-            else -> "✕ 搜:$query"
+        if (query.isEmpty()) {
+            emojiSearchQueryText.text = "🔍  搜索表情符号（拼音 / 英文 / 数字）"
+            emojiSearchQueryText.setTextColor(Color.parseColor(t.idleHintText))
+            emojiSearchClearBtn.visibility = View.GONE
+        } else {
+            val zhHint = if (emojiSearchTopZh.isNotEmpty()) "  ($emojiSearchTopZh)" else ""
+            emojiSearchQueryText.text = "🔍  $query$zhHint▎"
+            emojiSearchQueryText.setTextColor(Color.parseColor(t.keyText))
+            emojiSearchClearBtn.visibility = View.VISIBLE
         }
-        exitChip.textSize = 12f
-        styleCandidateChip(exitChip, highlight = true)
-        exitChip.visibility = View.VISIBLE
 
-        val count = minOf(matches.size, CANDIDATE_POOL_SIZE - 1)
-        for (i in 1 until CANDIDATE_POOL_SIZE) {
-            val chip = candidatePool[i]
-            val emIdx = i - 1
-            if (emIdx < count) {
-                chip.text = matches[emIdx].emoji
-                chip.textSize = 19f
-                styleCandidateChip(chip, highlight = false)
-                if (chip.visibility != View.VISIBLE) chip.visibility = View.VISIBLE
-            } else if (chip.visibility != View.GONE) {
-                chip.visibility = View.GONE
+        val count = minOf(matches.size, CANDIDATE_POOL_SIZE)
+        for (i in 0 until CANDIDATE_POOL_SIZE) {
+            val cell = emojiSearchResultPool[i]
+            if (i < count) {
+                cell.text = matches[i].emoji
+                if (cell.visibility != View.VISIBLE) cell.visibility = View.VISIBLE
+            } else if (cell.visibility != View.GONE) {
+                cell.visibility = View.GONE
             }
         }
     }
@@ -3184,7 +3563,7 @@ class PureInputMethodService : InputMethodService() {
     private fun buildSymbolPanelOverlay() {
         symbolPanelOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setBackgroundColor(Color.parseColor(currentTheme.keyNormalBg))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -3192,54 +3571,293 @@ class PureInputMethodService : InputMethodService() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
-        symbolKeyBtns.clear()
-        symbolFuncBtns.clear()
 
-        for (rowSyms in symbolPanelRows) {
+        // 1. 顶部 8 个小企鹅风格分类标签栏：🕒 | 1?# | () | → | ±×÷ | ① | ◇ | [全]
+        symbolTabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32))
+        }
+        symbolTabBtns.clear()
+        symbolTabUnderlines.clear()
+
+        for ((tabId, label) in fcitxSymbolTabs) {
+            val tabCell = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener { selectSymbolTab(tabId) }
+            }
+            val tv = TextView(this).apply {
+                text = label
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (tabId == 4) 11f else 13f)
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+            val underline = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2))
+            }
+            tabCell.addView(tv)
+            tabCell.addView(underline)
+            symbolTabBtns.add(tabId to tv)
+            symbolTabUnderlines.add(underline)
+            symbolTabBar.addView(tabCell)
+        }
+        symbolPanelOverlay.addView(symbolTabBar)
+
+        // 2. 中部符号主区 FrameLayout（1?# 固定 3 行键位 + 其他 7 类 10 列可滚动网格）
+        val symbolMidStack = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+
+        // 2A. 默认 1?# 精确 3 行极简无边框键位（1:1 复刻小企鹅截图）
+        symbolPrimaryGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        symbolPrimaryKeyBtns.clear()
+
+        val row1Keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+        val row2Keys = listOf("!", "@", "#", "$", "%", "^", "&", "*", "(", ")")
+        val row3Keys = listOf("'", "\"", "=", "_", "`", ":", ";", "?")
+
+        for (rKeys in listOf(row1Keys, row2Keys)) {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             }
-            for (s in rowSyms) {
-                val btn = makeNumpadCell(s, 17f, false, isVerticalWeighted = false, weight = 1f) {
-                    currentInputConnection?.commitText(s, 1)
-                }
-                symbolKeyBtns.add(btn)
+            for (sym in rKeys) {
+                val btn = makeFlatSymbolBtn(sym, 17f, 1f) { commitSymbolAndRecord(sym) }
+                symbolPrimaryKeyBtns.add(btn)
                 row.addView(btn)
             }
-            symbolPanelOverlay.addView(row)
+            symbolPrimaryGrid.addView(row)
         }
 
-        val bottomRow = LinearLayout(this).apply {
+        val row3 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val toNum = makeNumpadCell("123", 14f, true, isVerticalWeighted = false, weight = 1.2f) {
-            showBodyPanel(BodyPanel.NUMPAD)
+        for (sym in row3Keys) {
+            val btn = makeFlatSymbolBtn(sym, 17f, 1f) { commitSymbolAndRecord(sym) }
+            symbolPrimaryKeyBtns.add(btn)
+            row3.addView(btn)
         }
-        val toQwerty = makeNumpadCell("返回", 14f, true, isVerticalWeighted = false, weight = 1.2f) {
+        symbolPrimaryDelBtn = Button(this).apply {
+            text = "⌫"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(currentTheme.funcKeyText))
+            background = keyBg(currentTheme.funcKeyBg, "#991B1B", 6)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 1.45f).apply {
+                setMargins(dp(4), dp(2), dp(4), dp(2))
+            }
+        }
+        attachRepeatDeleteTouch(symbolPrimaryDelBtn)
+        row3.addView(symbolPrimaryDelBtn)
+        symbolPrimaryGrid.addView(row3)
+
+        // 2B. 其他 7 类符号的可滚动 10 列网格
+        symbolCategoryGrid = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+        }
+        symbolCategoryScroll = ScrollView(this).apply {
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            addView(symbolCategoryGrid)
+        }
+
+        symbolMidStack.addView(symbolPrimaryGrid)
+        symbolMidStack.addView(symbolCategoryScroll)
+        symbolPanelOverlay.addView(symbolMidStack)
+
+        // 3. 底栏（1:1 复刻小企鹅底栏）：ABC | , | 12/34 | [ 空格条 ] | . | 圆形蓝色回车 ↵
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(3), dp(6), dp(3))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42))
+        }
+
+        symbolBottomAbcBtn = makeFlatSymbolBtn("ABC", 13.5f, 1.35f) {
             showBodyPanel(BodyPanel.QWERTY)
-        }
-        val sp = makeNumpadCell("空格", 14f, false, isVerticalWeighted = false, weight = 2.6f) {
-            currentInputConnection?.commitText(" ", 1)
-        }
-        symbolDelBtn = makeNumpadCell("⌫", 17f, true, isVerticalWeighted = false, weight = 1.2f, onClick = null)
-        attachRepeatDeleteTouch(symbolDelBtn)
+        }.apply { typeface = Typeface.DEFAULT_BOLD }
 
-        symbolEnterBtn = makeNumpadCell("↵", 18f, true, isVerticalWeighted = false, weight = 1.3f) {
-            handleEnterKey()
+        symbolBottomCommaBtn = makeFlatSymbolBtn(",", 18f, 0.85f) {
+            commitSymbolAndRecord(",")
         }
 
-        symbolFuncBtns.add(toNum)
-        symbolFuncBtns.add(toQwerty)
-        symbolKeyBtns.add(sp)
+        symbolBottomNumBtn = makeFlatSymbolBtn("12\n34", 10.5f, 1.0f) {
+            showBodyPanel(BodyPanel.NUMPAD)
+        }.apply {
+            typeface = Typeface.DEFAULT_BOLD
+            setLineSpacing(0f, 0.88f)
+        }
 
-        bottomRow.addView(toNum)
-        bottomRow.addView(toQwerty)
-        bottomRow.addView(sp)
-        bottomRow.addView(symbolDelBtn)
-        bottomRow.addView(symbolEnterBtn)
-        symbolPanelOverlay.addView(bottomRow)
+        symbolBottomSpaceBtn = Button(this).apply {
+            text = ""
+            isAllCaps = false
+            stateListAnimator = null
+            elevation = 0f
+            background = keyBg(currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 6)
+            minWidth = 0
+            minimumWidth = 0
+            layoutParams = LinearLayout.LayoutParams(0, dp(32), 3.1f).apply {
+                setMargins(dp(4), 0, dp(4), 0)
+            }
+            setOnClickListener { currentInputConnection?.commitText(" ", 1) }
+        }
+
+        symbolBottomPeriodBtn = makeFlatSymbolBtn(".", 18f, 0.85f) {
+            commitSymbolAndRecord(".")
+        }
+
+        symbolBottomEnterBtn = Button(this).apply {
+            text = "↵"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 18f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(currentTheme.accentText))
+            background = keyBg(currentTheme.accentBg, currentTheme.accentPressedBg, 18)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                marginStart = dp(4)
+            }
+            setOnClickListener { handleEnterKey() }
+        }
+
+        bottomBar.addView(symbolBottomAbcBtn)
+        bottomBar.addView(symbolBottomCommaBtn)
+        bottomBar.addView(symbolBottomNumBtn)
+        bottomBar.addView(symbolBottomSpaceBtn)
+        bottomBar.addView(symbolBottomPeriodBtn)
+        bottomBar.addView(symbolBottomEnterBtn)
+        symbolPanelOverlay.addView(bottomBar)
+
+        selectSymbolTab(1)
+    }
+
+    private fun makeFlatSymbolBtn(label: String, textDp: Float, weight: Float, onClick: () -> Unit): Button {
+        val t = currentTheme
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, textDp)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(t.keyText))
+            background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, weight).apply {
+                setMargins(dp(1), dp(1), dp(1), dp(1))
+            }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun commitSymbolAndRecord(sym: String) {
+        currentInputConnection?.commitText(sym, 1)
+        if (!isSensitiveLocked) {
+            auxExecutor.execute {
+                CryptoStore.recordRecentSymbol(applicationContext, sym)
+            }
+        }
+    }
+
+    private fun selectSymbolTab(tabId: Int) {
+        selectedSymbolTab = tabId
+        refreshSymbolTabVisuals()
+        if (tabId == 1) {
+            symbolPrimaryGrid.visibility = View.VISIBLE
+            symbolCategoryScroll.visibility = View.GONE
+            return
+        }
+        symbolPrimaryGrid.visibility = View.GONE
+        symbolCategoryScroll.visibility = View.VISIBLE
+        symbolCategoryScroll.scrollTo(0, 0)
+
+        val symbols: List<String> = if (tabId == 0) {
+            val recents = CryptoStore.loadRecentSymbols(this)
+            if (recents.isNotEmpty()) recents else listOf("，", "。", "？", "！", "、", "：", "；", "“", "”", "（", "）", "@", "#", "%", "¥", "✓", "→", "★", "①", "②")
+        } else {
+            fcitxSymbolCategories[tabId].orEmpty()
+        }
+        populateSymbolCategoryGrid(symbols)
+    }
+
+    private fun populateSymbolCategoryGrid(symbols: List<String>) {
+        symbolCategoryGrid.removeAllViews()
+        val t = currentTheme
+        val cols = 10
+        var i = 0
+        while (i < symbols.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            for (c in 0 until cols) {
+                val idx = i + c
+                if (idx < symbols.size) {
+                    val sym = symbols[idx]
+                    val tv = TextView(this).apply {
+                        text = sym
+                        setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (sym.length >= 2) 13f else 16f)
+                        includeFontPadding = false
+                        gravity = Gravity.CENTER
+                        setTextColor(Color.parseColor(t.keyText))
+                        background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                        setOnClickListener { commitSymbolAndRecord(sym) }
+                    }
+                    row.addView(tv)
+                } else {
+                    row.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f)
+                    })
+                }
+            }
+            symbolCategoryGrid.addView(row)
+            i += cols
+        }
+    }
+
+    private fun refreshSymbolTabVisuals() {
+        val t = currentTheme
+        val activeColor = Color.parseColor(if (t.isLight) t.keyText else t.statusPinyinText)
+        val inactiveColor = Color.parseColor(t.idleHintText)
+        val lineColor = Color.parseColor(t.accentBg)
+        symbolTabBtns.forEachIndexed { idx, (tabId, tv) ->
+            val active = tabId == selectedSymbolTab
+            tv.setTextColor(if (active) activeColor else inactiveColor)
+            tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            symbolTabUnderlines[idx].setBackgroundColor(if (active) lineColor else Color.TRANSPARENT)
+        }
     }
 
     // ==================== 13. 7 色皮肤原位同步换肤 ====================
@@ -3313,20 +3931,39 @@ class PureInputMethodService : InputMethodService() {
             numpadEnterBtn.background = keyBg(theme.accentBg, theme.accentPressedBg, 7)
         }
 
+        if (::emojiSearchHeaderRow.isInitialized) {
+            emojiSearchHeaderRow.setBackgroundColor(Color.parseColor(theme.rootBg))
+            emojiSearchBackBtn.setTextColor(Color.parseColor(theme.keyText))
+            emojiSearchBackBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 17)
+            emojiSearchPillBox.background = roundedBg(theme.keyNormalBg, 17)
+            emojiSearchClearBtn.setTextColor(Color.parseColor(theme.idleHintText))
+            emojiSearchClearBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 14)
+            emojiSearchResultBar.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+            for (cell in emojiSearchResultPool) {
+                cell.background = keyBg(theme.candidateBarBg, theme.keyPressedBg, 8)
+            }
+        }
+
         if (::symbolPanelOverlay.isInitialized) {
-            symbolPanelOverlay.setBackgroundColor(Color.parseColor(theme.rootBg))
-            for (b in symbolKeyBtns) {
+            symbolPanelOverlay.setBackgroundColor(Color.parseColor(theme.keyNormalBg))
+            symbolTabBar.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+            for (b in symbolPrimaryKeyBtns) {
                 b.setTextColor(Color.parseColor(theme.keyText))
-                b.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 7)
+                b.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 6)
             }
-            for (b in symbolFuncBtns) {
-                b.setTextColor(Color.parseColor(theme.funcKeyText))
-                b.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 7)
+            symbolPrimaryDelBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            symbolPrimaryDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 6)
+            for (b in listOf(symbolBottomAbcBtn, symbolBottomCommaBtn, symbolBottomNumBtn, symbolBottomPeriodBtn)) {
+                b.setTextColor(Color.parseColor(theme.keyText))
+                b.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 6)
             }
-            symbolDelBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            symbolDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 7)
-            symbolEnterBtn.setTextColor(Color.parseColor(theme.accentText))
-            symbolEnterBtn.background = keyBg(theme.accentBg, theme.accentPressedBg, 7)
+            symbolBottomSpaceBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
+            symbolBottomEnterBtn.setTextColor(Color.parseColor(theme.accentText))
+            symbolBottomEnterBtn.background = keyBg(theme.accentBg, theme.accentPressedBg, 18)
+            refreshSymbolTabVisuals()
+            if (activePanel == BodyPanel.SYMBOL && selectedSymbolTab != 1) {
+                selectSymbolTab(selectedSymbolTab)
+            }
         }
 
         refreshMoreToolsGridVisuals()
@@ -3344,14 +3981,14 @@ class PureInputMethodService : InputMethodService() {
             emojiPanelOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
             emojiTopBackBtn.setTextColor(Color.parseColor(theme.funcKeyText))
             emojiTopBackBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 16)
-            emojiSearchTriggerBtn.setTextColor(Color.parseColor(theme.keyText))
+            emojiSearchTriggerBtn.setTextColor(Color.parseColor(theme.idleHintText))
             emojiSearchTriggerBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 16)
-            emojiBottomInfoText.setTextColor(Color.parseColor(theme.idleHintText))
             emojiBottomBackBtn.setTextColor(Color.parseColor(theme.accentText))
             emojiBottomBackBtn.background = keyBg(theme.secondaryAccentBg, theme.secondaryAccentPressedBg, 6)
             emojiDelBtn.setTextColor(Color.parseColor(theme.funcKeyText))
             emojiDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 6)
             refreshEmojiTabHighlights()
+            refreshEmojiBottomModeButtons()
             if (::emojiListAdapter.isInitialized) emojiListAdapter.notifyDataSetChanged()
         }
 
@@ -3410,8 +4047,18 @@ class PureInputMethodService : InputMethodService() {
             cursorDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 6)
             cursorBackBtn.setTextColor(Color.parseColor(theme.accentText))
             cursorBackBtn.background = keyBg(theme.secondaryAccentBg, theme.secondaryAccentPressedBg, 6)
-            cursorTrackpadView.setTextColor(Color.parseColor(theme.funcKeyText))
-            cursorTrackpadView.background = keyBg(theme.funcKeyBg, theme.accentBg, 6)
+            cursorGestureTileBtn.setTextColor(Color.parseColor(theme.keyText))
+            cursorGestureTileBtn.background = keyBg(theme.keyNormalBg, theme.accentBg, 8)
+            if (::cursorGesturePadView.isInitialized) {
+                cursorGesturePadView.applyColors(
+                    isLight = theme.isLight,
+                    overlayBgHex = theme.overlayBg,
+                    accentHex = theme.accentBg,
+                    candidateBgHex = theme.candidateBarBg,
+                    keyTextHex = theme.keyText,
+                    hintHex = theme.idleHintText
+                )
+            }
         }
 
         if (::privatePanelOverlay.isInitialized) {
@@ -4657,11 +5304,19 @@ class PureInputMethodService : InputMethodService() {
         if (!::transientStatusRow.isInitialized) return
         transientStatusRow.visibility = View.GONE
         statusStopVoiceBtn.visibility = View.GONE
-        val hasCandidates = isEmojiSearchMode || composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()
-        if (hasCandidates) {
+        if (isEmojiSearchMode) {
+            iconToolbar.visibility = View.GONE
+            candidateRowWrapper.visibility = View.GONE
+            emojiSearchHeaderRow.visibility = View.VISIBLE
+            emojiSearchResultBar.visibility = View.VISIBLE
+        } else if (composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()) {
+            emojiSearchHeaderRow.visibility = View.GONE
+            emojiSearchResultBar.visibility = View.GONE
             iconToolbar.visibility = View.GONE
             candidateRowWrapper.visibility = View.VISIBLE
         } else {
+            emojiSearchHeaderRow.visibility = View.GONE
+            emojiSearchResultBar.visibility = View.GONE
             candidateRowWrapper.visibility = View.GONE
             iconToolbar.visibility = View.VISIBLE
         }

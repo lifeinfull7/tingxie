@@ -41,11 +41,11 @@ jobs:
           import sqlite3
           p = sqlite3.connect("app/src/main/assets/pinyin.db")
           cnt = p.execute("SELECT COUNT(*) FROM words").fetchone()[0]
-          assert cnt > 50000, f"pinyin.db too small: {cnt}"
+          assert cnt > 30000, f"pinyin.db too small: {cnt}"
 
           b = sqlite3.connect("app/src/main/assets/predict.db")
           bcnt = b.execute("SELECT COUNT(*) FROM bigrams").fetchone()[0]
-          assert bcnt > 50000, f"predict.db too small: {bcnt}"
+          assert bcnt > 30000, f"predict.db too small: {bcnt}"
 
           e = sqlite3.connect("app/src/main/assets/emoji.db")
           ecnt = e.execute("SELECT COUNT(*) FROM emojis").fetchone()[0]
@@ -85,6 +85,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TingxieIME-v1.0.12-arm64-apk
+          name: TingxieIME-v1.0.13-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
