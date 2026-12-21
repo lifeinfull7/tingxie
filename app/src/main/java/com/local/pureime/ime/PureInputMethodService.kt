@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.PorterDuff
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
@@ -150,10 +151,12 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 1. 顶部双固定高度栏（topCandidateSlot 36dp 常驻占高不收缩，彻底根治打字/点✕时的窗口跳动闪烁）
+    // 1. 透明顶槽 + 不透明键盘主体壳（无候选词时顶槽全透明且穿透触摸，彻底消除工具栏上方空白灰带且零闪烁）
     private lateinit var rootContainer: LinearLayout
     private lateinit var topCandidateSlot: FrameLayout
+    private lateinit var keyboardShell: LinearLayout
     private lateinit var topBarFrame: FrameLayout
+    private val tmpInsetsLoc = IntArray(2)
     private lateinit var iconToolbar: LinearLayout
     private lateinit var tbMenuBtn: ImageButton
     private lateinit var tbCustomScroll: HorizontalScrollView
@@ -527,6 +530,22 @@ class PureInputMethodService : InputMethodService() {
 
     override fun onEvaluateFullscreenMode(): Boolean = false
 
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (!::keyboardShell.isInitialized || !::topCandidateSlot.isInitialized) return
+        if (keyboardShell.height <= 0) return
+        val hasTopStrip = (::candidateRowWrapper.isInitialized && candidateRowWrapper.visibility == View.VISIBLE) ||
+            (::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE)
+        val anchorView: View = if (hasTopStrip) topCandidateSlot else keyboardShell
+        anchorView.getLocationInWindow(tmpInsetsLoc)
+        val topInWindow = tmpInsetsLoc[1]
+        if (topInWindow >= 0) {
+            outInsets.contentTopInsets = topInWindow
+            outInsets.visibleTopInsets = topInWindow
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
+        }
+    }
+
     override fun onCreateInputView(): View {
         val settings = CryptoStore.loadSettings(this)
         currentTheme = KeyboardTheme.byId(settings.themeId)
@@ -536,17 +555,33 @@ class PureInputMethodService : InputMethodService() {
         enabledToolbarIds = ToolbarCatalog.sanitize(settings.toolbarIds)
         isTraditionalInput = settings.traditionalInput
 
+        // 确保系统输入法窗口底色全透明，避免空闲透明顶槽透出系统灰底
+        try {
+            window?.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        } catch (_: Exception) {
+        }
+
         rootContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
-            setPadding(dp(4), dp(4), dp(4), dp(8))
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(0, 0, 0, 0)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // 1. 固定高度 36dp 顶槽（常驻占高永不收缩，彻底根治点击键盘与关闭✕的闪烁；放候选词条 / 表情搜索框）
+        keyboardShell = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setPadding(dp(4), dp(3), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // 1. 透明顶槽（36dp 常驻占高零闪烁；空闲全透明且触摸穿透，绝不出现工具栏上方空白灰带）
         buildIconToolbar()
         buildCandidateAndStatusBar()
         buildEmojiSearchResultBar()
@@ -555,10 +590,10 @@ class PureInputMethodService : InputMethodService() {
         topBarFrame.addView(emojiSearchResultBar)
         rootContainer.addView(topCandidateSlot)
 
-        // 2. 固定高度 40dp 工具栏槽（常驻工具栏图标不被候选词遮挡；搜表情时显示表情结果条）
-        rootContainer.addView(topBarFrame)
+        // 2. 工具栏 + 键盘主体统一装入不透明 keyboardShell
+        keyboardShell.addView(topBarFrame)
 
-        // 2. 固定高度主体区 FrameLayout（严格锁死高度，杜绝滚动面板撑满全屏）
+        // 3. 固定高度主体区 FrameLayout（严格锁死高度，杜绝滚动面板撑满全屏）
         bodyStack = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -622,7 +657,8 @@ class PureInputMethodService : InputMethodService() {
         }
         bodyStack.addView(cursorGesturePadView)
 
-        rootContainer.addView(bodyStack)
+        keyboardShell.addView(bodyStack)
+        rootContainer.addView(keyboardShell)
 
         applyThemeInPlace(currentTheme)
         showBodyPanel(BodyPanel.QWERTY)
@@ -1702,11 +1738,11 @@ class PureInputMethodService : InputMethodService() {
 
     private fun buildCandidateAndStatusBar() {
         topCandidateSlot = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setBackgroundColor(Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(36)
-            ).apply { bottomMargin = dp(2) }
+            )
         }
 
         topBarFrame = FrameLayout(this).apply {
@@ -1725,6 +1761,7 @@ class PureInputMethodService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+            setPadding(dp(4), 0, dp(4), 0)
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1840,7 +1877,7 @@ class PureInputMethodService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor(currentTheme.rootBg))
-            setPadding(dp(4), dp(3), dp(6), dp(3))
+            setPadding(dp(8), dp(3), dp(8), dp(3))
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -2169,57 +2206,8 @@ class PureInputMethodService : InputMethodService() {
         // 已移除顶部实时插入点预览条界面，所有光标定位与编辑功能完整保留
         // 4 行 × 5 列严格等宽等高布局：真四向十字方向键 (↑↓←→) 居中围绕等大的「长按滑控」
 
-        // Row 1: 文首 | 词← | 词→ | 文尾 | 全选(按后自动变成剪切)
+        // Row 1 (1:1 复刻图2): 选择 | (空) | ↑ | (空) | 全选(按后自动变成剪切)
         val row1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
-            isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
-            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
-            refreshCursorPreview()
-        }
-        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, true, onClick = null)
-        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
-
-        val wordRightBtn = makeCompactCursorBtn("词→", 12f, true, onClick = null)
-        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
-
-        val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
-            isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
-            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
-            refreshCursorPreview()
-        }
-        cursorSelectAllCutBtn = makeCompactCursorBtn("全选", 11.5f, true) {
-            if (!isSelectAllCutReady) {
-                currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
-                isSelectAllCutReady = true
-                isCursorSelectMode = false
-                updateSelectAllCutBtnStyle()
-                updateCursorSelectBtnStyle()
-                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
-            } else {
-                performSafeCopyOrCut(isCut = true, allowWholeFallback = true)
-                isSelectAllCutReady = false
-                isCursorSelectMode = false
-                CursorController.resetAnchor()
-                updateSelectAllCutBtnStyle()
-                updateCursorSelectBtnStyle()
-                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
-            }
-        }
-        cursorFuncBtns.addAll(listOf(homeBtn, wordLeftBtn, wordRightBtn, endBtn))
-        row1.addView(homeBtn)
-        row1.addView(wordLeftBtn)
-        row1.addView(wordRightBtn)
-        row1.addView(endBtn)
-        row1.addView(cursorSelectAllCutBtn)
-        cursorEditOverlay.addView(row1)
-
-        // Row 2: 选择 | (空) | ↑ (正上方) | (空) | 复制
-        val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
@@ -2239,27 +2227,42 @@ class PureInputMethodService : InputMethodService() {
         val upBtn = makeCompactCursorBtn("↑", 16f, false, onClick = null)
         attachRepeatCursorTouch(upBtn, CursorAction.UP)
 
-        val safeCopyBtn = makeCompactCursorBtn("复制", 11.5f, true) {
-            performSafeCopyOrCut(isCut = false)
-            isSelectAllCutReady = false
-            isCursorSelectMode = false
-            CursorController.resetAnchor()
-            updateSelectAllCutBtnStyle()
-            updateCursorSelectBtnStyle()
+        cursorSelectAllCutBtn = makeCompactCursorBtn("全选", 11.5f, true) {
+            if (!isSelectAllCutReady) {
+                currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
+                isSelectAllCutReady = true
+                isCursorSelectMode = false
+                updateSelectAllCutBtnStyle()
+                updateCursorSelectBtnStyle()
+                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
+            } else {
+                performSafeCopyOrCut(isCut = true, allowWholeFallback = true)
+                isSelectAllCutReady = false
+                isCursorSelectMode = false
+                CursorController.resetAnchor()
+                updateSelectAllCutBtnStyle()
+                updateCursorSelectBtnStyle()
+                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
+            }
         }
-        cursorFuncBtns.add(safeCopyBtn)
         cursorPrimaryBtns.add(upBtn)
-        row2.addView(cursorSelectToggleBtn)
-        row2.addView(makeGridSpacer())
-        row2.addView(upBtn)
-        row2.addView(makeGridSpacer())
-        row2.addView(safeCopyBtn)
-        cursorEditOverlay.addView(row2)
+        row1.addView(cursorSelectToggleBtn)
+        row1.addView(makeGridSpacer())
+        row1.addView(upBtn)
+        row1.addView(makeGridSpacer())
+        row1.addView(cursorSelectAllCutBtn)
+        cursorEditOverlay.addView(row1)
 
-        // Row 3: (空) | ← (正左) | 长按滑控 (正中，与复制等按钮完全同尺寸) | → (正右) | 粘贴
-        val row3 = LinearLayout(this).apply {
+        // Row 2 (1:1 复刻图2): 文首 | ← | 长按滑控 | → | 复制
+        val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
         }
         val leftBtn = makeCompactCursorBtn("←", 16f, false, onClick = null)
         attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
@@ -2273,6 +2276,37 @@ class PureInputMethodService : InputMethodService() {
         val rightBtn = makeCompactCursorBtn("→", 16f, false, onClick = null)
         attachRepeatCursorTouch(rightBtn, CursorAction.RIGHT)
 
+        val safeCopyBtn = makeCompactCursorBtn("复制", 11.5f, true) {
+            performSafeCopyOrCut(isCut = false)
+            isSelectAllCutReady = false
+            isCursorSelectMode = false
+            CursorController.resetAnchor()
+            updateSelectAllCutBtnStyle()
+            updateCursorSelectBtnStyle()
+        }
+        cursorFuncBtns.addAll(listOf(homeBtn, safeCopyBtn))
+        cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
+        row2.addView(homeBtn)
+        row2.addView(leftBtn)
+        row2.addView(cursorGestureTileBtn)
+        row2.addView(rightBtn)
+        row2.addView(safeCopyBtn)
+        cursorEditOverlay.addView(row2)
+
+        // Row 3 (1:1 复刻图2): 文尾 | (空) | ↓ | (空) | 粘贴
+        val row3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
+        val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
+        attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
+
         val safePasteBtn = makeCompactCursorBtn("粘贴", 11.5f, true) {
             isSelectAllCutReady = false
             isCursorSelectMode = false
@@ -2281,16 +2315,16 @@ class PureInputMethodService : InputMethodService() {
             updateCursorSelectBtnStyle()
             performSafePasteLatest()
         }
-        cursorFuncBtns.add(safePasteBtn)
-        cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
+        cursorFuncBtns.addAll(listOf(endBtn, safePasteBtn))
+        cursorPrimaryBtns.add(downBtn)
+        row3.addView(endBtn)
         row3.addView(makeGridSpacer())
-        row3.addView(leftBtn)
-        row3.addView(cursorGestureTileBtn)
-        row3.addView(rightBtn)
+        row3.addView(downBtn)
+        row3.addView(makeGridSpacer())
         row3.addView(safePasteBtn)
         cursorEditOverlay.addView(row3)
 
-        // Row 4: 返回 | (空) | ↓ (正下方) | (空) | ⌫ (X)
+        // Row 4 (1:1 复刻图2): 返回 | 词← | (空) | 词→ | ⌫
         val row4 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -2298,17 +2332,20 @@ class PureInputMethodService : InputMethodService() {
         cursorBackBtn = makeCompactCursorBtn("返回", 11.5f, true) {
             showBodyPanel(BodyPanel.QWERTY)
         }
-        val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
-        attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
+        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
+
+        val wordRightBtn = makeCompactCursorBtn("词→", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
 
         cursorDelBtn = makeCompactCursorBtn("⌫", 15f, true, onClick = null)
         attachRepeatDeleteTouch(cursorDelBtn)
 
-        cursorPrimaryBtns.add(downBtn)
+        cursorFuncBtns.addAll(listOf(wordLeftBtn, wordRightBtn))
         row4.addView(cursorBackBtn)
+        row4.addView(wordLeftBtn)
         row4.addView(makeGridSpacer())
-        row4.addView(downBtn)
-        row4.addView(makeGridSpacer())
+        row4.addView(wordRightBtn)
         row4.addView(cursorDelBtn)
         cursorEditOverlay.addView(row4)
     }
@@ -4114,8 +4151,9 @@ class PureInputMethodService : InputMethodService() {
         currentTheme = theme
         if (!::rootContainer.isInitialized) return
 
-        rootContainer.setBackgroundColor(Color.parseColor(theme.rootBg))
-        topCandidateSlot.setBackgroundColor(Color.parseColor(theme.rootBg))
+        rootContainer.setBackgroundColor(Color.TRANSPARENT)
+        topCandidateSlot.setBackgroundColor(Color.TRANSPARENT)
+        keyboardShell.setBackgroundColor(Color.parseColor(theme.rootBg))
         topBarFrame.setBackgroundColor(Color.parseColor(theme.rootBg))
         candidateRowWrapper.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
         transientStatusRow.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
