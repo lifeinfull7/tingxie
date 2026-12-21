@@ -25,6 +25,7 @@ object CryptoStore {
     private const val FILE_USER_FREQ = "user_word_freq.enc"
     private const val FILE_USER_BIGRAM = "user_bigram_freq.enc"
     private const val FILE_SETTINGS = "ime_settings.enc"
+    private const val FILE_RECENT_EMOJIS = "recent_emojis.enc"
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
@@ -44,7 +45,7 @@ object CryptoStore {
         return generator.generateKey()
     }
 
-    private fun encryptAndWrite(context: Context, fileName: String, plainText: String) {
+    fun encryptAndWriteBlob(context: Context, fileName: String, plainText: String) {
         synchronized(this) {
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
@@ -66,7 +67,7 @@ object CryptoStore {
         }
     }
 
-    private fun readAndDecrypt(context: Context, fileName: String): String? {
+    fun readAndDecryptBlob(context: Context, fileName: String): String? {
         synchronized(this) {
             val file = File(context.filesDir, fileName)
             if (!file.exists()) return null
@@ -87,20 +88,34 @@ object CryptoStore {
         }
     }
 
+    fun deleteBlob(context: Context, fileName: String) {
+        synchronized(this) {
+            File(context.filesDir, fileName).delete()
+        }
+    }
+
     data class ImeSettings(
         val voiceAutoStopOnSilence: Boolean = false,
         val enableVoiceReplaceRules: Boolean = false,
-        val themeId: String = "obsidian"
+        val themeId: String = "obsidian",
+        val decoyClipboardGuard: Boolean = true,
+        val customDecoyText: String = "",
+        val transSrcLang: String = "zh-CN",
+        val transDstLang: String = "en"
     )
 
     fun loadSettings(context: Context): ImeSettings {
-        val json = readAndDecrypt(context, FILE_SETTINGS) ?: return ImeSettings()
+        val json = readAndDecryptBlob(context, FILE_SETTINGS) ?: return ImeSettings()
         return try {
             val obj = JSONObject(json)
             ImeSettings(
                 voiceAutoStopOnSilence = obj.optBoolean("voiceAutoStopOnSilence", false),
                 enableVoiceReplaceRules = obj.optBoolean("enableVoiceReplaceRules", false),
-                themeId = obj.optString("themeId", "obsidian")
+                themeId = obj.optString("themeId", "obsidian"),
+                decoyClipboardGuard = obj.optBoolean("decoyClipboardGuard", true),
+                customDecoyText = obj.optString("customDecoyText", ""),
+                transSrcLang = obj.optString("transSrcLang", "zh-CN"),
+                transDstLang = obj.optString("transDstLang", "en")
             )
         } catch (_: Exception) {
             ImeSettings()
@@ -112,12 +127,39 @@ object CryptoStore {
             put("voiceAutoStopOnSilence", settings.voiceAutoStopOnSilence)
             put("enableVoiceReplaceRules", settings.enableVoiceReplaceRules)
             put("themeId", settings.themeId)
+            put("decoyClipboardGuard", settings.decoyClipboardGuard)
+            put("customDecoyText", settings.customDecoyText)
+            put("transSrcLang", settings.transSrcLang)
+            put("transDstLang", settings.transDstLang)
         }
-        encryptAndWrite(context, FILE_SETTINGS, obj.toString())
+        encryptAndWriteBlob(context, FILE_SETTINGS, obj.toString())
+    }
+
+    fun loadRecentEmojis(context: Context): MutableList<String> {
+        val json = readAndDecryptBlob(context, FILE_RECENT_EMOJIS) ?: return mutableListOf()
+        return try {
+            val arr = JSONArray(json)
+            MutableList(arr.length()) { i -> arr.optString(i, "") }
+                .filter { it.isNotEmpty() }
+                .toMutableList()
+        } catch (_: Exception) {
+            mutableListOf()
+        }
+    }
+
+    fun recordRecentEmoji(context: Context, emoji: String) {
+        if (emoji.isEmpty()) return
+        val list = loadRecentEmojis(context)
+        list.remove(emoji)
+        list.add(0, emoji)
+        val trimmed = if (list.size > 40) list.subList(0, 40) else list
+        val arr = JSONArray()
+        trimmed.forEach { arr.put(it) }
+        encryptAndWriteBlob(context, FILE_RECENT_EMOJIS, arr.toString())
     }
 
     fun loadPhrases(context: Context): MutableList<String> {
-        val json = readAndDecrypt(context, FILE_PHRASES) ?: return mutableListOf()
+        val json = readAndDecryptBlob(context, FILE_PHRASES) ?: return mutableListOf()
         return try {
             val arr = JSONArray(json)
             MutableList(arr.length()) { i -> arr.optString(i, "") }
@@ -131,11 +173,11 @@ object CryptoStore {
     fun savePhrases(context: Context, phrases: List<String>) {
         val arr = JSONArray()
         phrases.filter { it.isNotEmpty() }.forEach { arr.put(it) }
-        encryptAndWrite(context, FILE_PHRASES, arr.toString())
+        encryptAndWriteBlob(context, FILE_PHRASES, arr.toString())
     }
 
     fun loadBlacklist(context: Context): Set<String> {
-        val json = readAndDecrypt(context, FILE_BLACKLIST)
+        val json = readAndDecryptBlob(context, FILE_BLACKLIST)
             ?: return SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES
         return try {
             val arr = JSONArray(json)
@@ -153,15 +195,15 @@ object CryptoStore {
     fun saveBlacklist(context: Context, packages: Collection<String>) {
         val arr = JSONArray()
         packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().forEach { arr.put(it) }
-        encryptAndWrite(context, FILE_BLACKLIST, arr.toString())
+        encryptAndWriteBlob(context, FILE_BLACKLIST, arr.toString())
     }
 
     fun loadVoiceReplacesRaw(context: Context): String {
-        return readAndDecrypt(context, FILE_REPLACES) ?: ""
+        return readAndDecryptBlob(context, FILE_REPLACES) ?: ""
     }
 
     fun saveVoiceReplacesRaw(context: Context, rawText: String) {
-        encryptAndWrite(context, FILE_REPLACES, rawText.trim())
+        encryptAndWriteBlob(context, FILE_REPLACES, rawText.trim())
     }
 
     fun loadVoiceReplacePairs(context: Context): List<Pair<String, String>> {
@@ -183,11 +225,11 @@ object CryptoStore {
     }
 
     fun loadCustomPredictsRaw(context: Context): String {
-        return readAndDecrypt(context, FILE_CUSTOM_PREDICTS) ?: ""
+        return readAndDecryptBlob(context, FILE_CUSTOM_PREDICTS) ?: ""
     }
 
     fun saveCustomPredictsRaw(context: Context, rawText: String) {
-        encryptAndWrite(context, FILE_CUSTOM_PREDICTS, rawText.trim())
+        encryptAndWriteBlob(context, FILE_CUSTOM_PREDICTS, rawText.trim())
     }
 
     fun loadCustomPredictMap(context: Context): Map<String, List<String>> {
@@ -212,7 +254,7 @@ object CryptoStore {
     }
 
     fun loadUserWordFreq(context: Context): MutableMap<String, Int> {
-        val json = readAndDecrypt(context, FILE_USER_FREQ) ?: return HashMap()
+        val json = readAndDecryptBlob(context, FILE_USER_FREQ) ?: return HashMap()
         return try {
             val obj = JSONObject(json)
             val map = HashMap<String, Int>()
@@ -238,11 +280,11 @@ object CryptoStore {
         }
         val obj = JSONObject()
         trimmed.forEach { (k, v) -> obj.put(k, v) }
-        encryptAndWrite(context, FILE_USER_FREQ, obj.toString())
+        encryptAndWriteBlob(context, FILE_USER_FREQ, obj.toString())
     }
 
     fun loadUserBigrams(context: Context): MutableMap<String, MutableMap<String, Int>> {
-        val json = readAndDecrypt(context, FILE_USER_BIGRAM) ?: return HashMap()
+        val json = readAndDecryptBlob(context, FILE_USER_BIGRAM) ?: return HashMap()
         return try {
             val root = JSONObject(json)
             val map = HashMap<String, MutableMap<String, Int>>()
@@ -281,7 +323,7 @@ object CryptoStore {
             m.forEach { (n, c) -> obj.put(n, c) }
             root.put(p, obj)
         }
-        encryptAndWrite(context, FILE_USER_BIGRAM, root.toString())
+        encryptAndWriteBlob(context, FILE_USER_BIGRAM, root.toString())
     }
 
     fun clearAllLearning(context: Context) {

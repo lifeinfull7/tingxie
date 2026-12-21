@@ -22,11 +22,14 @@ import android.widget.TextView
 import android.widget.Toast
 import com.local.pureime.asr.SherpaSenseVoiceEngine
 import com.local.pureime.data.OfflineAssetExtractor
+import com.local.pureime.emoji.EmojiEngine
 import com.local.pureime.pinyin.PinyinEngine
 import com.local.pureime.predict.PredictEngine
 import com.local.pureime.security.ClipboardShredder
 import com.local.pureime.security.CryptoStore
+import com.local.pureime.security.EncryptedClipboardManager
 import com.local.pureime.security.SensitiveDetector
+import com.local.pureime.translate.OfflineTranslator
 
 class MainActivity : Activity() {
 
@@ -38,9 +41,11 @@ class MainActivity : Activity() {
     private lateinit var dictInfoView: TextView
     private lateinit var phrasesListContainer: LinearLayout
     private lateinit var phraseInput: EditText
+    private lateinit var customDecoyInput: EditText
     private lateinit var voiceReplaceInput: EditText
     private lateinit var customPredictInput: EditText
     private lateinit var blacklistInput: EditText
+    private lateinit var decoyGuardCheck: CheckBox
     private lateinit var autoStopCheck: CheckBox
     private lateinit var voiceReplaceCheck: CheckBox
     private val themeSwatches = ArrayList<Pair<KeyboardTheme, Button>>()
@@ -58,7 +63,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全中文一体版 v1.0.7"
+            text = "听写输入法 · 离线全功能版 v1.0.8"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -72,7 +77,7 @@ class MainActivity : Activity() {
         root.addView(reportView)
 
         dictInfoView = TextView(this).apply {
-            text = "正在检测内置全中文词库与离线语音模型..."
+            text = "正在检测全中文词库、全表情库、6语种翻译库与离线语音模型..."
             textSize = 12f
             setTextColor(Color.parseColor("#93C5FD"))
             setPadding(0, 0, 0, dp(12))
@@ -94,11 +99,9 @@ class MainActivity : Activity() {
         })
         root.addView(setupRow)
 
-        // 7 色键盘皮肤选择器
-        root.addView(sectionTitle("键盘皮肤（7 色可选，也可点键盘左上角四格工具栏切换）"))
-        val skinRow1 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
+        // 7 色皮肤
+        root.addView(sectionTitle("键盘皮肤（7 色可选）"))
+        val skinRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val skinRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(6), 0, 0)
@@ -119,11 +122,7 @@ class MainActivity : Activity() {
                     val cur = CryptoStore.loadSettings(this@MainActivity)
                     CryptoStore.saveSettings(this@MainActivity, cur.copy(themeId = themeItem.id))
                     refreshThemeSwatches()
-                    Toast.makeText(
-                        this@MainActivity,
-                        "已切换皮肤：${themeItem.displayName}（点击下方测试框即时预览）",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    Toast.makeText(this@MainActivity, "已切换皮肤：${themeItem.displayName}", Toast.LENGTH_SHORT).show()
                 }
             }
             themeSwatches.add(themeItem to btn)
@@ -134,16 +133,16 @@ class MainActivity : Activity() {
         refreshThemeSwatches()
 
         // 现场测试区
-        root.addView(sectionTitle("现场验收（6 图标工具栏 / 九宫格数字键盘 / 换肤 / 语音 / 熔断）"))
+        root.addView(sectionTitle("现场验收（全表情+搜索 / 6语种翻译 / 加密剪贴板+虚假占位 / 数字键盘）"))
         root.addView(EditText(this).apply {
-            hint = "普通测试框：点 123 切九宫格数字，顶部 6 图标切工具/表情/光标/语音"
+            hint = "普通测试框：点笑脸搜表情、点“翻译”离线译6语、点“剪贴板”安全复制与伪装"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             background = cardBg("#1C2028")
             setPadding(dp(12), dp(10), dp(12), dp(10))
         })
         root.addView(EditText(this).apply {
-            hint = "数字测试框：点击此处自动弹出九宫格数字键盘"
+            hint = "数字测试框：自动弹出九宫格数字键盘"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             inputType = InputType.TYPE_CLASS_NUMBER
@@ -155,7 +154,7 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         })
         root.addView(EditText(this).apply {
-            hint = "密码测试框：点击此处立即触发红色安全熔断"
+            hint = "密码测试框：立即触发红色安全熔断"
             setHintTextColor(Color.parseColor("#6B7280"))
             setTextColor(Color.WHITE)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -167,12 +166,69 @@ class MainActivity : Activity() {
             ).apply { topMargin = dp(8) }
         })
 
-        // 语音与纠错开关
-        root.addView(sectionTitle("语音与纠错行为开关（默认全部关闭）"))
+        // 加密剪贴板与虚假读取保护设置
         val settings = CryptoStore.loadSettings(this)
+        root.addView(sectionTitle("加密剪贴板 & 虚假读取保护（防其他 App 偷读剪贴板）"))
+        decoyGuardCheck = CheckBox(this).apply {
+            text = "开启系统剪贴板虚假读取保护（真实内容仅存输入法加密库，系统板自动覆写为随机无意义占位文本）"
+            isChecked = settings.decoyClipboardGuard
+            setTextColor(Color.parseColor("#E5E7EB"))
+            textSize = 13f
+            setOnCheckedChangeListener { _, checked ->
+                val cur = CryptoStore.loadSettings(this@MainActivity)
+                CryptoStore.saveSettings(this@MainActivity, cur.copy(decoyClipboardGuard = checked))
+                if (checked) {
+                    val d = EncryptedClipboardManager.writeDecoyToSystemClipboard(this@MainActivity)
+                    Toast.makeText(this@MainActivity, "已开启伪装保护 · 当前系统板占位=$d", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        root.addView(decoyGuardCheck)
 
+        val decoyRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
+        customDecoyInput = EditText(this).apply {
+            hint = "自定义占位前缀（留空则自动随机生成 ref_xxxx 等无意义文本）"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setText(settings.customDecoyText)
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            background = cardBg("#1C2028")
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val saveDecoyBtn = makeActionButton("保存并伪装", "#0F766E", 0f) {
+            val cur = CryptoStore.loadSettings(this)
+            CryptoStore.saveSettings(this, cur.copy(customDecoyText = customDecoyInput.text.toString().trim()))
+            val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
+            Toast.makeText(this, "已保存 · 当前系统剪贴板=$decoy", Toast.LENGTH_SHORT).show()
+        }
+        decoyRow.addView(customDecoyInput)
+        decoyRow.addView(saveDecoyBtn)
+        root.addView(decoyRow)
+
+        val clipManageRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        clipManageRow.addView(makeActionButton("立即写入随机假占位", "#1D4ED8", 1f) {
+            val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
+            Toast.makeText(this, "系统板已写入假占位：$decoy", Toast.LENGTH_SHORT).show()
+        })
+        clipManageRow.addView(makeActionButton("清空真实加密剪贴库", "#7F1D1D", 1f) {
+            EncryptedClipboardManager.clearAll(this)
+            Toast.makeText(this, "已彻底销毁输入法内部加密剪贴历史", Toast.LENGTH_SHORT).show()
+            inspectOfflineAssetsAsync()
+        })
+        root.addView(clipManageRow)
+
+        // 语音与纠错开关
+        root.addView(sectionTitle("语音与纠错行为开关（默认关闭）"))
         autoStopCheck = CheckBox(this).apply {
-            text = "说话停顿 3.5 秒自动结束录音（建议保持关闭，防止说长句中途换气被截断）"
+            text = "说话停顿 3.5 秒自动结束录音（建议保持关闭，防长句中途换气截断）"
             isChecked = settings.voiceAutoStopOnSilence
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 13f
@@ -184,7 +240,7 @@ class MainActivity : Activity() {
         root.addView(autoStopCheck)
 
         voiceReplaceCheck = CheckBox(this).apply {
-            text = "启用下方手动语音替换表（默认关闭，严格不做任何自动纠错或自动改字）"
+            text = "启用下方手动语音替换表（默认关闭，严格不做任何自动纠错）"
             isChecked = settings.enableVoiceReplaceRules
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 13f
@@ -195,8 +251,8 @@ class MainActivity : Activity() {
         }
         root.addView(voiceReplaceCheck)
 
-        // 手动语音替换表
-        root.addView(sectionTitle("可选：手动语音词替换表（每行 旧词=新词，不勾选上方开关不生效）"))
+        // 可选手动语音替换表
+        root.addView(sectionTitle("可选：手动语音词替换表（每行 旧词=新词）"))
         voiceReplaceInput = EditText(this).apply {
             hint = "例如：\n讯飞=讯飞"
             setHintTextColor(Color.parseColor("#6B7280"))
@@ -244,7 +300,7 @@ class MainActivity : Activity() {
         })
 
         // 私有直输短语
-        root.addView(sectionTitle("私有直输短语（AES-GCM 本地加密，commitText 上屏不走剪贴板）"))
+        root.addView(sectionTitle("私有直输短语（AES-GCM 本地加密，commitText 上屏）"))
         val addRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -314,7 +370,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(14), 0, 0)
         }
-        dangerRow.addView(makeActionButton("一键粉碎剪贴板", "#7F1D1D", 1f) {
+        dangerRow.addView(makeActionButton("彻底粉碎系统剪贴板", "#7F1D1D", 1f) {
             val ok = ClipboardShredder.shred(this)
             Toast.makeText(this, if (ok) "已覆写并清空系统剪贴板" else "清空失败", Toast.LENGTH_SHORT).show()
         })
@@ -388,34 +444,22 @@ class MainActivity : Activity() {
         Thread {
             val hasPinyin = OfflineAssetExtractor.assetExists(this, "pinyin.db")
             val hasPredict = OfflineAssetExtractor.assetExists(this, "predict.db")
+            val hasEmoji = OfflineAssetExtractor.assetExists(this, "emoji.db")
+            val hasTrans = OfflineAssetExtractor.assetExists(this, "translate.db")
             val hasAsr = SherpaSenseVoiceEngine(this).isModelBundled()
 
-            var pErr: String? = null
-            val pCount = if (hasPinyin) {
-                PinyinEngine(applicationContext).let { e ->
-                    val n = e.countWords()
-                    pErr = e.lastError
-                    e.close()
-                    n
-                }
-            } else 0
-
-            val bCount = if (hasPredict) {
-                PredictEngine(applicationContext).let { e ->
-                    val n = e.countPairs()
-                    e.close()
-                    n
-                }
-            } else 0
+            val pCount = if (hasPinyin) PinyinEngine(applicationContext).let { val n = it.countWords(); it.close(); n } else 0
+            val bCount = if (hasPredict) PredictEngine(applicationContext).let { val n = it.countPairs(); it.close(); n } else 0
+            val eCount = if (hasEmoji) EmojiEngine(applicationContext).countAll() else 0
+            val tStats = if (hasTrans) OfflineTranslator(applicationContext).let { val s = it.countStats(); it.close(); s } else Triple(0, 0, 0)
+            val vaultCount = EncryptedClipboardManager.countItems(applicationContext)
 
             runOnUiThread {
                 dictInfoView.text = buildString {
-                    append("全中文离线词库：")
-                    append(if (pCount > 0) "拼音/简拼 $pCount 词" else "未就绪(${pErr ?: "缺失"})")
-                    append(" | 下文联想 ")
-                    append(if (bCount > 0) "$bCount 条" else "未就绪")
-                    append("\n离线语音模型：")
-                    append(if (hasAsr) "SenseVoice-Small INT8 已内置（支持90秒长句分段）" else "未内置")
+                    appendLine("全中文词库：拼音/简拼 $pCount 词 | 下文联想 $bCount 条")
+                    appendLine("全量表情库：$eCount 个表情（支持中文/拼音/英文离线检索）")
+                    appendLine("离线翻译库：简繁OpenCC ${tStats.first} 条 | 6语整句 ${tStats.second} 条 | 词典 ${tStats.third} 条")
+                    append("离线语音：${if (hasAsr) "SenseVoice INT8 已内置" else "未内置"} | 加密剪贴库：$vaultCount 条")
                 }
             }
         }.start()
@@ -437,7 +481,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6 一致，可直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6/v1.0.7 一致，直接覆盖升级免卸载")
         }
     }
 
