@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var phraseInput: EditText
     private lateinit var customDecoyInput: EditText
     private lateinit var voiceReplaceInput: EditText
+    private lateinit var customDictInput: EditText
     private lateinit var customPredictInput: EditText
     private lateinit var blacklistInput: EditText
     private lateinit var decoyGuardCheck: CheckBox
@@ -64,7 +65,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全功能版 v1.0.20"
+            text = "听写输入法 · 离线全功能版 v1.0.21"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -309,6 +310,36 @@ class MainActivity : Activity() {
         root.addView(makeActionButton("保存替换表", "#2563EB", 0f) {
             CryptoStore.saveVoiceReplacesRaw(this, voiceReplaceInput.text.toString())
             Toast.makeText(this, "已加密保存", Toast.LENGTH_SHORT).show()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(40)
+            ).apply { topMargin = dp(6) }
+        })
+
+        root.addView(sectionTitle("个人自定义词库（每行 词条 或 词条=拼音，自动支持全拼/简拼/混拼）"))
+        customDictInput = EditText(this).apply {
+            hint = "例如：\n听写输入法\n高启强=gao qi qiang"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setText(CryptoStore.loadCustomDictRaw(this@MainActivity))
+            setTextColor(Color.parseColor("#E5E7EB"))
+            textSize = 13f
+            minLines = 3
+            gravity = Gravity.TOP or Gravity.START
+            background = cardBg("#1C2028")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        root.addView(customDictInput)
+        root.addView(makeActionButton("保存个人词库", "#2563EB", 0f) {
+            val raw = customDictInput.text.toString()
+            Thread {
+                val engine = PinyinEngine(applicationContext)
+                val count = CryptoStore.saveCustomDictRaw(this, raw) { w -> engine.inferPinyinTokens(w) }
+                engine.close()
+                runOnUiThread {
+                    Toast.makeText(this, "已加密保存 $count 条个人自定义词条", Toast.LENGTH_SHORT).show()
+                }
+            }.start()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -581,7 +612,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.19 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.20 一致，直接覆盖升级免卸载")
         }
     }
 

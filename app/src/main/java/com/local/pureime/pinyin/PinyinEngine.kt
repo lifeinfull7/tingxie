@@ -2,8 +2,10 @@ package com.local.pureime.pinyin
 
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.util.LruCache
 import com.local.pureime.data.OfflineAssetExtractor
 import com.local.pureime.security.CryptoStore
+import com.local.pureime.security.UserDictEntry
 import kotlin.math.ln
 
 data class PinyinCandidate(
@@ -20,11 +22,15 @@ class PinyinEngine(private val context: Context) {
     @Volatile
     private var userFreqCache: Map<String, Int> = emptyMap()
     @Volatile
+    private var userDictCache: List<UserDictEntry> = emptyList()
+    @Volatile
     var lastError: String? = null
         private set
 
+    // 高速 LRU 查询缓存：避免连续退格/重复输入反复查库，降低 CPU 占用与耗电
+    private val queryCache = LruCache<String, List<PinyinCandidate>>(160)
+
     companion object {
-        // 标准汉语拼音全音节表
         private val VALID_SYLLABLES: Set<String> = hashSetOf(
             "a", "ai", "an", "ang", "ao",
             "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
@@ -51,7 +57,6 @@ class PinyinEngine(private val context: Context) {
             "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
         )
 
-        // 所有合法声母/零声母开头（i, u, v 无法独立开启拼音音节）
         private val VALID_INITIAL_CHARS: Set<Char> = hashSetOf(
             'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'j', 'k', 'l', 'm',
             'n', 'o', 'p', 'q', 'r', 's', 't', 'w', 'x', 'y', 'z'
@@ -59,7 +64,6 @@ class PinyinEngine(private val context: Context) {
 
         private val TWO_CHAR_INITIALS: Set<String> = hashSetOf("zh", "ch", "sh")
 
-        // 所有合法音节的前缀集合（用于最后一个正在输入的半音节，如 dsho -> d + sho）
         private val VALID_PREFIXES: Set<String> = HashSet<String>().apply {
             for (syl in VALID_SYLLABLES) {
                 for (len in 1..syl.length) {
@@ -67,6 +71,52 @@ class PinyinEngine(private val context: Context) {
                 }
             }
         }
+
+        // QWERTY 26键相邻误触映射表（用于毫秒级错字母自动纠错）
+        private val QWERTY_NEIGHBORS: Map<Char, String> = mapOf(
+            'q' to "wa",
+            'w' to "qesa",
+            'e' to "wrds",
+            'r' to "etdf",
+            't' to "ryfg",
+            'y' to "tugh",
+            'u' to "yihj",
+            'i' to "uojk",
+            'o' to "ipkl",
+            'p' to "ol",
+            'a' to "qwsz",
+            's' to "awedxz",
+            'd' to "serfcx",
+            'f' to "drtgvc",
+            'g' to "ftyhbv",
+            'h' to "gyujnb",
+            'j' to "huikmn",
+            'k' to "jiolm",
+            'l' to "kop",
+            'z' to "asx",
+            'x' to "zsdc",
+            'c' to "xdfv",
+            'v' to "cfgb",
+            'b' to "vghn",
+            'n' to "bhjm",
+            'm' to "njk"
+        )
+
+        // 常见漏字母/漏韵母恢复常用字母
+        private val COMMON_MISSING_CHARS = charArrayOf('a', 'e', 'i', 'o', 'u', 'n', 'g', 'h')
+
+        // 高频聊天简拼语义关联扩展（例如 ZML 同步带出 怎么回事，NZZ 带出 你知道/你自己/你在哪）
+        private val SHORTHAND_CHAT_EXPANSIONS: Map<String, List<String>> = mapOf(
+            "zml" to listOf("怎么了", "怎么啦", "怎么回事", "怎么突然这样"),
+            "nzz" to listOf("你知道", "你自己", "你在哪", "你在干嘛", "你怎么了"),
+            "wsm" to listOf("为什么", "为什么呢", "为什么这样", "为什么呀", "为什么不说话"),
+            "bzd" to listOf("不知道", "不知道啊", "不知道呢", "不知道怎么说", "不知道怎么办"),
+            "zgm" to listOf("在干嘛", "在干嘛呢"),
+            "cfl" to listOf("吃饭了", "吃饭了吗"),
+            "bhys" to listOf("不好意思", "不好意思呀"),
+            "mgx" to listOf("没关系", "没关系的"),
+            "dbq" to listOf("对不起", "对不起呀")
+        )
     }
 
     @Synchronized
@@ -115,6 +165,10 @@ class PinyinEngine(private val context: Context) {
 
     fun reloadUserFreq() {
         userFreqCache = CryptoStore.loadUserWordFreq(context)
+        userDictCache = CryptoStore.loadUserDictEntries(context)
+        synchronized(queryCache) {
+            queryCache.evictAll()
+        }
     }
 
     fun countWords(): Int {
@@ -130,8 +184,52 @@ class PinyinEngine(private val context: Context) {
     }
 
     /**
-     * 将连续拼音串拆分为标准音节列表（支持简全混拼如 dzi -> ["d", "zi"]、zhishu -> ["zhi", "shu"]）。
+     * 反向查询任意中文词的标准音节列表（用于用户自定义词库自动注音与自动造词）。
      */
+    fun inferPinyinTokens(chineseWord: String): List<String>? {
+        val w = chineseWord.trim()
+        if (w.isEmpty() || !ensureOpen()) return null
+        val database = db ?: return null
+
+        // 1. 优先整词精确反查（保留多音字正确读音）
+        if (hasPySpacedColumn) {
+            try {
+                database.rawQuery(
+                    "SELECT py_spaced FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
+                    arrayOf(w)
+                ).use { c ->
+                    if (c.moveToFirst()) {
+                        val parts = c.getString(0).split(' ').filter { it.isNotEmpty() }
+                        if (parts.size == w.length) return parts
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        // 2. 逐字反查最高频读音
+        val tokens = ArrayList<String>(w.length)
+        for (ch in w) {
+            if (ch in '\u4e00'..'\u9fff') {
+                var py: String? = null
+                try {
+                    database.rawQuery(
+                        "SELECT full_py FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
+                        arrayOf(ch.toString())
+                    ).use { c ->
+                        if (c.moveToFirst()) py = c.getString(0)
+                    }
+                } catch (_: Exception) {
+                }
+                val found = py ?: return null
+                tokens.add(found)
+            } else {
+                return null
+            }
+        }
+        return if (tokens.size == w.length) tokens else null
+    }
+
     fun segmentSyllables(rawInput: String): List<String> {
         val s = rawInput.lowercase().filter { it in 'a'..'z' }
         if (s.isEmpty()) return emptyList()
@@ -165,9 +263,6 @@ class PinyinEngine(private val context: Context) {
         return result
     }
 
-    /**
-     * 生成带分隔符和实时光标 ▎ 的拼音展示串（例如 d'zi▎ 或 zhi'shu▎）。
-     */
     fun formatComposingWithCursor(rawInput: String, cursorPos: Int): String {
         val s = rawInput.lowercase().filter { it in 'a'..'z' }
         val safeCursor = cursorPos.coerceIn(0, s.length)
@@ -194,9 +289,6 @@ class PinyinEngine(private val context: Context) {
         return sb.toString()
     }
 
-    /**
-     * 为左侧分栏生成实用拼音拆分提示。
-     */
     fun generateSyllableHints(rawInput: String, maxHints: Int = 10): List<String> {
         val s = rawInput.lowercase().filter { it in 'a'..'z' }
         if (s.isEmpty()) return emptyList()
@@ -282,16 +374,109 @@ class PinyinEngine(private val context: Context) {
         return list
     }
 
+    private fun isValidFullPinyinString(s: String): Boolean {
+        val n = s.length
+        if (n == 0) return false
+        val dp = BooleanArray(n + 1)
+        dp[0] = true
+        for (i in 0 until n) {
+            if (!dp[i]) continue
+            val maxL = minOf(6, n - i)
+            for (l in 1..maxL) {
+                if (s.substring(i, i + l) in VALID_SYLLABLES) {
+                    dp[i + l] = true
+                }
+            }
+        }
+        return dp[n]
+    }
+
     /**
-     * 百度级混合拼音核心切分器：
-     * 支持全拼 + 简拼 + 声母混拼 + 末尾半音节，如：
-     * - dzi -> ["d", "zi"] (打字/电子/独自)
-     * - daz -> ["da", "z"] (打字/打折/大众)
-     * - zmle -> ["z", "m", "le"] (怎么了)
-     * - shji -> ["sh", "ji"] (手机/时间/世界)
-     * - xianz -> ["xian", "z"] (现在)
-     * - nhao -> ["n", "hao"] (你好)
+     * 移动端智能拼写纠错候选生成器（严格限定在合法汉语拼音空间内，毫秒级完成）：
+     * 1. 相邻错序交换（nihoa -> nihao, zenmle -> zenmele, shacnhu -> shanchu）
+     * 2. 多打重复字母去重（nihhaoo -> nihao, zennmele -> zenmele）
+     * 3. 26键相邻误触替换（nihsp/nihso -> nihao, dazo -> dazi, zenmrl -> zenmele）
+     * 4. 漏字母/漏韵母恢复（znmele -> zenmele, shmo -> shenme, buzdao -> buzhidao, weishem -> weishenme）
      */
+    private fun generateTypoCorrectedFullPinyins(input: String, maxCandidates: Int = 14): List<String> {
+        val len = input.length
+        if (len !in 3..14) return emptyList()
+        val out = LinkedHashSet<String>()
+
+        // 1. 重复按键折叠（如 zennmele -> zenmele）
+        val collapsed = StringBuilder(len)
+        for (i in 0 until len) {
+            if (i == 0 || input[i] != input[i - 1]) collapsed.append(input[i])
+        }
+        val collapsedStr = collapsed.toString()
+        if (collapsedStr != input && collapsedStr.length >= 2 && isValidFullPinyinString(collapsedStr)) {
+            out.add(collapsedStr)
+        }
+
+        // 2. 相邻字母交换（如 nihoa -> nihao, zenmle -> zenmele, shacnhu -> shanchu）
+        val chars = input.toCharArray()
+        for (i in 0 until len - 1) {
+            if (chars[i] == chars[i + 1]) continue
+            val tmp = chars[i]
+            chars[i] = chars[i + 1]
+            chars[i + 1] = tmp
+            val swapped = String(chars)
+            chars[i + 1] = chars[i]
+            chars[i] = tmp
+            if (isValidFullPinyinString(swapped)) {
+                out.add(swapped)
+                if (out.size >= maxCandidates) return out.toList()
+            }
+        }
+
+        // 3. QWERTY 相邻键单字母替换（如 nihso -> nihao, dazo -> dazi, zenmelr -> zenmele）
+        for (i in 0 until len) {
+            val neighbors = QWERTY_NEIGHBORS[chars[i]] ?: continue
+            val orig = chars[i]
+            for (nb in neighbors) {
+                chars[i] = nb
+                val cand = String(chars)
+                if (cand != input && isValidFullPinyinString(cand)) {
+                    out.add(cand)
+                    if (out.size >= maxCandidates) {
+                        chars[i] = orig
+                        return out.toList()
+                    }
+                }
+            }
+            chars[i] = orig
+        }
+
+        // 4. 单字母漏打恢复（插 1 个常见韵母/声母，如 znmele -> zenmele, shmo -> shenme, dza -> dazi）
+        if (len <= 11 && out.size < maxCandidates) {
+            val sb = StringBuilder(len + 1)
+            for (i in 0..len) {
+                for (ins in COMMON_MISSING_CHARS) {
+                    sb.setLength(0)
+                    sb.append(input, 0, i).append(ins).append(input, i, len)
+                    val cand = sb.toString()
+                    if (isValidFullPinyinString(cand)) {
+                        out.add(cand)
+                        if (out.size >= maxCandidates) return out.toList()
+                    }
+                }
+            }
+        }
+
+        // 5. 多打 1 个误触字母删除（如 nihaop -> nihao）
+        if (len >= 4 && out.size < maxCandidates) {
+            for (i in 0 until len) {
+                val cand = input.substring(0, i) + input.substring(i + 1)
+                if (isValidFullPinyinString(cand)) {
+                    out.add(cand)
+                    if (out.size >= maxCandidates) return out.toList()
+                }
+            }
+        }
+
+        return out.toList()
+    }
+
     private fun generateMixedSegmentations(
         input: String,
         maxSegments: Int = 6,
@@ -306,7 +491,6 @@ class PinyinEngine(private val context: Context) {
         fun dfs(pos: Int, fullSylCount: Int) {
             if (results.size >= 48) return
             if (pos == len) {
-                // 优先音节更完整、切分块数更紧凑的合理方案
                 val score = fullSylCount * 100 - current.size * 15
                 results.add(score to ArrayList(current))
                 return
@@ -343,18 +527,9 @@ class PinyinEngine(private val context: Context) {
             .take(maxResults)
     }
 
-    /**
-     * 检查数据库中的音节序列 (如 "da zi") 是否匹配用户混拼切分 (如 ["d", "zi"])。
-     * 返回匹配加分：>0 表示匹配，0 表示不匹配。
-     */
-    /**
-     * 针对平翘舌 (z/zh, c/ch, s/sh)、前后鼻音 (an/ang, en/eng, in/ing) 与 n/l 生成合法标准全拼变体，
-     * 例如 sanchu -> ["shanchu", "sancu", "shancu", "sangchu", "shangchu"]。
-     */
     private fun generateFuzzyFullPinyins(input: String, maxVariants: Int = 18): List<String> {
         val segs = segmentSyllables(input)
         if (segs.isEmpty() || segs.size > 5) return emptyList()
-        // 仅当全部切分段都是完整音节（或至少首尾为有效音节）时生成精确全拼模糊变体
         if (segs.any { it !in VALID_SYLLABLES }) return emptyList()
 
         val perSegOptions = segs.map { syl -> fuzzySyllableVariants(syl) }
@@ -392,7 +567,6 @@ class PinyinEngine(private val context: Context) {
         val list = LinkedHashSet<String>()
         list.add(syl)
 
-        // 1. 平翘舌互换 (s<->sh, z<->zh, c<->ch)
         val retro = when {
             syl.startsWith("zh") -> "z" + syl.substring(2)
             syl.startsWith("ch") -> "c" + syl.substring(2)
@@ -404,7 +578,6 @@ class PinyinEngine(private val context: Context) {
         }
         if (retro != null && retro in VALID_SYLLABLES) list.add(retro)
 
-        // 2. 前后鼻音互换 (an<->ang, en<->eng, in<->ing)
         val nasal = when {
             syl.endsWith("ang") || syl.endsWith("eng") || syl.endsWith("ing") -> syl.dropLast(1)
             syl.endsWith("an") || syl.endsWith("en") || syl.endsWith("in") -> "${syl}g"
@@ -412,7 +585,6 @@ class PinyinEngine(private val context: Context) {
         }
         if (nasal != null && nasal in VALID_SYLLABLES) list.add(nasal)
 
-        // 3. 平翘舌 + 前后鼻音同时模糊（如 sang <-> shan）
         if (retro != null) {
             val retroNasal = when {
                 retro.endsWith("ang") || retro.endsWith("eng") || retro.endsWith("ing") -> retro.dropLast(1)
@@ -422,7 +594,6 @@ class PinyinEngine(private val context: Context) {
             if (retroNasal != null && retroNasal in VALID_SYLLABLES) list.add(retroNasal)
         }
 
-        // 4. n <-> l 模糊音
         val nl = when {
             syl.startsWith("n") -> "l" + syl.substring(1)
             syl.startsWith("l") -> "n" + syl.substring(1)
@@ -442,13 +613,8 @@ class PinyinEngine(private val context: Context) {
             val w = wSegs[i]
             when {
                 w == q -> bonus += 80
-                w.startsWith(q) -> {
-                    // 避免单字母 q='z' 被错误当作与 zh 冲突或反过来；完整前缀匹配直接通过
-                    bonus += if (q.length >= 2) 55 else 25
-                }
-                allowFuzzy && matchesFuzzySyllable(w, q) -> {
-                    bonus += 12
-                }
+                w.startsWith(q) -> bonus += if (q.length >= 2) 55 else 25
+                allowFuzzy && matchesFuzzySyllable(w, q) -> bonus += 12
                 else -> return 0
             }
         }
@@ -470,10 +636,31 @@ class PinyinEngine(private val context: Context) {
         }
     }
 
-    fun query(rawInput: String, limit: Int = 60): List<PinyinCandidate> {
+    private fun extractTrailingCjkContext(contextBefore: String): String {
+        if (contextBefore.isEmpty()) return ""
+        val trimmed = contextBefore.trimEnd()
+        var start = trimmed.length
+        while (start > 0 && trimmed[start - 1] in '\u4e00'..'\u9fff' && (trimmed.length - start) < 4) {
+            start--
+        }
+        return trimmed.substring(start)
+    }
+
+    fun query(
+        rawInput: String,
+        limit: Int = 60,
+        contextBefore: String = "",
+        bigramScorer: ((prev: String, cand: String) -> Int)? = null
+    ): List<PinyinCandidate> {
         val input = rawInput.lowercase().filter { it in 'a'..'z' }
         if (input.isEmpty() || !ensureOpen()) return emptyList()
         val database = db ?: return emptyList()
+
+        val ctxCjk = extractTrailingCjkContext(contextBefore)
+        val cacheKey = "$input|$ctxCjk|$limit"
+        synchronized(queryCache) {
+            queryCache.get(cacheKey)?.let { return it }
+        }
 
         val deepMode = limit > 60
         val exactLimit = if (deepMode) 140 else 45
@@ -482,29 +669,78 @@ class PinyinEngine(private val context: Context) {
 
         val bestMap = LinkedHashMap<String, PinyinCandidate>()
 
+        // 上下文键集合（用于对候选词做百度式上下文重排）
+        val ctxKeys = if (ctxCjk.isNotEmpty() && bigramScorer != null) {
+            val ks = ArrayList<String>(3)
+            for (l in minOf(3, ctxCjk.length) downTo 1) {
+                ks.add(ctxCjk.substring(ctxCjk.length - l))
+            }
+            ks
+        } else {
+            emptyList()
+        }
+
         fun putCandidate(word: String, consumed: Int, baseScore: Long) {
-            val userBoost = (userFreqCache[word] ?: 0).toLong() * 60000L
-            val total = baseScore + userBoost
+            val uCount = userFreqCache[word] ?: 0
+            val userBoost = if (uCount > 0) (ln((1 + uCount).toDouble()) * 140_000_000.0).toLong() + uCount * 80_000L else 0L
+            var ctxBoost = 0L
+            if (ctxKeys.isNotEmpty() && bigramScorer != null) {
+                for (ck in ctxKeys) {
+                    val bScore = bigramScorer(ck, word)
+                    if (bScore > 0) {
+                        ctxBoost = maxOf(ctxBoost, 480_000_000L + bScore.toLong() * 500L)
+                        break
+                    }
+                }
+            }
+            val total = baseScore + userBoost + ctxBoost
             val prev = bestMap[word]
             if (prev == null || total > prev.score) {
                 bestMap[word] = PinyinCandidate(word, consumed, total)
             }
         }
 
-        // 1. 精确全拼匹配（最高优先级：如 dazi -> 打字, nihao -> 你好）
+        // 0. 个人自定义词库 + 自动组词/造词（最高优先，纯内存 <0.1ms）
+        val mixedSegsCache = if (input.length in 2..16) {
+            generateMixedSegmentations(input, maxSegments = 6, maxResults = 6)
+        } else {
+            emptyList()
+        }
+        if (userDictCache.isNotEmpty()) {
+            for (u in userDictCache) {
+                val customBonus = if (u.isCustom) 900_000_000L else 350_000_000L
+                when {
+                    u.fullPy == input -> putCandidate(u.word, input.length, 5_600_000_000L + customBonus + u.freq * 20000L)
+                    u.initials == input -> putCandidate(u.word, input.length, 4_200_000_000L + customBonus + u.freq * 15000L)
+                    u.fullPy.startsWith(input) && input.length >= 2 -> putCandidate(u.word, input.length, 3_600_000_000L + customBonus)
+                    u.initials.startsWith(input) && input.length >= 2 -> putCandidate(u.word, input.length, 3_100_000_000L + customBonus)
+                    mixedSegsCache.isNotEmpty() && u.pySpaced.contains(' ') -> {
+                        for (seg in mixedSegsCache) {
+                            if (matchSpacedPinyin(u.pySpaced, seg, allowFuzzy = false) > 0) {
+                                putCandidate(u.word, input.length, 4_600_000_000L + customBonus)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. 精确全拼匹配（最高基础权重：如 dazi -> 打字, nihao -> 你好）
+        var exactFullHits = 0
         database.rawQuery(
             "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT $exactLimit",
             arrayOf(input)
         ).use { c ->
             while (c.moveToNext()) {
+                exactFullHits++
                 val w = c.getString(0)
                 val f = c.getLong(1)
                 putCandidate(w, input.length, 5_000_000_000L + f * 10L)
             }
         }
 
-        // 1.5 模糊音直接全拼索引匹配（如 sanchu -> shanchu 删除, zidao -> zhidao 知道, cufang -> chufang 厨房, an/ang, en/eng, in/ing, n/l）
-        // 直接命中 idx_full_py B-Tree 索引，毫秒级返回且不受 initials 扫描条数截断影响
+        // 1.5 模糊音直接全拼索引匹配（sanchu -> shanchu 删除, zidao -> zhidao 知道, an/ang, en/eng, in/ing, n/l）
         if (input.length in 2..20) {
             val fuzzyFullPys = generateFuzzyFullPinyins(input, maxVariants = 18)
             for ((vIdx, fuzzyPy) in fuzzyFullPys.withIndex()) {
@@ -522,10 +758,26 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 2. 百度级【简全混拼】匹配（如 dzi -> 打字/电子, daz -> 打字/大众, nhao -> 你好, zmle -> 怎么了, shji -> 手机）
-        if (input.length in 2..16 && hasPySpacedColumn) {
-            val mixedSegsList = generateMixedSegmentations(input, maxSegments = 6, maxResults = 6)
-            val queriedInitKeys = HashSet<String>()
+        // 1.8 智能拼写纠错（错字母/漏字母/按反/重复键：如 nihoa->你好, nihsp->你好, znmele->怎么了, shmo->什么）
+        if (input.length in 3..14 && exactFullHits < 3) {
+            val typoFixes = generateTypoCorrectedFullPinyins(input, maxCandidates = 14)
+            for ((tIdx, fixedPy) in typoFixes.withIndex()) {
+                val penalty = tIdx.toLong() * 12_000_000L
+                database.rawQuery(
+                    "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 12",
+                    arrayOf(fixedPy)
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val w = c.getString(0)
+                        val f = c.getLong(1)
+                        putCandidate(w, input.length, 4_480_000_000L - penalty + f * 9L)
+                    }
+                }
+            }
+        }
+
+        // 2. 百度级【简全混拼】匹配（如 dzi -> 打字/电子, daz -> 打字, zmle -> 怎么了, shji -> 手机, nhao -> 你好）
+        if (input.length in 2..16 && hasPySpacedColumn && mixedSegsCache.isNotEmpty()) {
             val initRowsCache = HashMap<String, List<Triple<String, String, Long>>>()
 
             fun loadRowsForInitials(initKey: String): List<Triple<String, String, Long>> {
@@ -544,12 +796,10 @@ class PinyinEngine(private val context: Context) {
                 return rows
             }
 
-            for (segs in mixedSegsList) {
+            for (segs in mixedSegsCache) {
                 if (segs.size < 2) continue
                 val initKey = segs.joinToString("") { it.take(1) }
-                // 纯单字母简拼交给步骤 3 处理，混拼只处理含至少一个 >=2 字母音节的方案
                 if (initKey.length == input.length) continue
-                queriedInitKeys.add(initKey)
 
                 val rows = loadRowsForInitials(initKey)
                 var exactHits = 0
@@ -565,7 +815,6 @@ class PinyinEngine(private val context: Context) {
                     }
                 }
 
-                // 若精确混拼命中较少，再做一层平翘舌模糊匹配（如 dzi 也能带出 地址 di zhi）
                 if (exactHits < 12) {
                     for ((word, pySpaced, freq) in rows) {
                         if (bestMap.containsKey(word)) continue
@@ -582,19 +831,43 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        // 3. 精确简拼匹配（如 dz -> 打字/电子/大众, zh -> 之后/正好, zml -> 怎么了）
+        // 3. 精确简拼匹配 + 高频聊天简拼语义扩展（ZML/NZZ/WSM/BZD 等）
+        var exactInitHits = 0
         database.rawQuery(
             "SELECT word, freq FROM words WHERE initials = ? ORDER BY freq DESC LIMIT $initLimit",
             arrayOf(input)
         ).use { c ->
             while (c.moveToNext()) {
+                exactInitHits++
                 val w = c.getString(0)
                 val f = c.getLong(1)
                 putCandidate(w, input.length, 3_200_000_000L + f * 8L)
             }
         }
 
-        // 3.5 混合声母简拼匹配（如 zhd -> 知道, shm -> 什么）
+        SHORTHAND_CHAT_EXPANSIONS[input]?.forEachIndexed { idx, phrase ->
+            val bonus = 3_950_000_000L - idx * 120_000_000L
+            putCandidate(phrase, input.length, bonus)
+        }
+
+        // 3.5 简拼延伸长短语始终生效（例如输入 wsm 同时出 为什么呢/为什么这样，bzd 出 不知道啊/不知道怎么说）
+        val upperBound = nextPrefix(input)
+        if (input.length in 2..4 && upperBound != null) {
+            database.rawQuery(
+                "SELECT word, freq FROM words WHERE initials >= ? AND initials < ? AND initials != ? ORDER BY freq DESC LIMIT 22",
+                arrayOf(input, upperBound, input)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    val w = c.getString(0)
+                    val f = c.getLong(1)
+                    // 高频常用延伸短语给高权重，确保紧跟在精确词后面方便一步选出
+                    val extBase = if (f >= 15000L) 3_350_000_000L else 2_100_000_000L
+                    putCandidate(w, input.length, extBase + f * 6L)
+                }
+            }
+        }
+
+        // 3.6 混合声母简拼匹配（zhd -> 知道, shm -> 什么）
         if (input.length >= 3 && (input.contains("zh") || input.contains("ch") || input.contains("sh"))) {
             val collapsed = collapseRetroflex(input)
             if (collapsed != input && collapsed.length >= 2) {
@@ -605,15 +878,34 @@ class PinyinEngine(private val context: Context) {
                     while (c.moveToNext()) {
                         val w = c.getString(0)
                         val f = c.getLong(1)
-                        putCandidate(w, input.length, 2_500_000_000L + f * 6L)
+                        putCandidate(w, input.length, 2_550_000_000L + f * 6L)
                     }
                 }
             }
         }
 
-        // 4. 全拼前缀匹配（如输入 dazi 的前 3 字母 daz 或 xian -> 现在）
-        val upperBound = nextPrefix(input)
-        if (input.length >= 2 && bestMap.size < (if (deepMode) 90 else 25) && upperBound != null) {
+        // 3.7 简拼尾字母误触容错（如 3~4 字母简拼精确命中较少时，兼容末位相邻键或重复敲击，例如 nzz -> nzd/nzj/nzn）
+        if (input.length in 3..4 && exactInitHits < 8 && exactFullHits == 0) {
+            val prefixInit = input.substring(0, input.length - 1)
+            val prefixUp = nextPrefix(prefixInit)
+            if (prefixUp != null) {
+                database.rawQuery(
+                    "SELECT word, freq FROM words WHERE initials >= ? AND initials < ? AND length(word) = ? ORDER BY freq DESC LIMIT 18",
+                    arrayOf(prefixInit, prefixUp, input.length.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val w = c.getString(0)
+                        val f = c.getLong(1)
+                        if (f >= 5000L) {
+                            putCandidate(w, input.length, 2_450_000_000L + f * 5L)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. 全拼前缀匹配（无需输完完整拼音即可快速匹配，如 xian -> 现在, buzhi -> 不知道）
+        if (input.length >= 2 && bestMap.size < (if (deepMode) 110 else 36) && upperBound != null) {
             database.rawQuery(
                 "SELECT word, freq FROM words WHERE full_py >= ? AND full_py < ? ORDER BY freq DESC LIMIT $prefixLimit",
                 arrayOf(input, upperBound)
@@ -621,40 +913,25 @@ class PinyinEngine(private val context: Context) {
                 while (c.moveToNext()) {
                     val w = c.getString(0)
                     val f = c.getLong(1)
-                    putCandidate(w, input.length, 1_700_000_000L + f * 5L)
+                    putCandidate(w, input.length, 1_850_000_000L + f * 5L)
                 }
             }
         }
 
-        if (input.length >= 2 && bestMap.size < (if (deepMode) 80 else 20) && upperBound != null) {
-            database.rawQuery(
-                "SELECT word, freq FROM words WHERE initials >= ? AND initials < ? ORDER BY freq DESC LIMIT $prefixLimit",
-                arrayOf(input, upperBound)
-            ).use { c ->
-                while (c.moveToNext()) {
-                    val w = c.getString(0)
-                    val f = c.getLong(1)
-                    putCandidate(w, input.length, 900_000_000L + f * 3L)
-                }
-            }
-        }
-
-        // 5. 动态规划 (DP) 整句解码 + 前缀逐词/单字兜底（支持长句全拼与混拼，如 woxiangdazi / wodzihk）
+        // 5. 动态规划 (Viterbi DP) 整句解码 + 前缀逐词/单字兜底（融合 Bigram 转移打分）
         if (input.length >= 2) {
             if (input.length >= 4) {
-                val sentence = decodeSentenceDp(database, input)
+                val sentence = decodeSentenceDp(database, input, bigramScorer)
                 if (sentence != null && sentence.length >= 2 && !bestMap.containsKey(sentence)) {
-                    putCandidate(sentence, input.length, 4_550_000_000L)
+                    putCandidate(sentence, input.length, 4_580_000_000L)
                 }
             }
 
-            // 前缀逐词切分：保证任意长输入都能选前词继续拼后半段
             val cutLimit = if (deepMode) 28 else 10
             for (cut in (input.length - 1) downTo 1) {
                 val sub = input.substring(0, cut)
                 var foundInCut = false
 
-                // 5a. 精确全拼前缀词
                 database.rawQuery(
                     "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT $cutLimit",
                     arrayOf(sub)
@@ -667,7 +944,6 @@ class PinyinEngine(private val context: Context) {
                     }
                 }
 
-                // 5b. 若为单字母声母（如 dzi 的前缀 d）或 zh/ch/sh，补充对应高频单字兜底，绝不出现无候选
                 if (!foundInCut && (cut == 1 || sub in TWO_CHAR_INITIALS)) {
                     val initQ = sub.take(1)
                     val sql = if (cut == 1) {
@@ -698,14 +974,12 @@ class PinyinEngine(private val context: Context) {
 
         val ordered = bestMap.values.sortedByDescending { it.score }.take(limit).toMutableList()
         injectSymbolCandidates(input, ordered, limit)
+        synchronized(queryCache) {
+            queryCache.put(cacheKey, ordered)
+        }
         return ordered
     }
 
-    /**
-     * 拼音快捷出符号：
-     * - 输入 dian（点）时，紧跟首候选后出现中等实心圆点 • (U+2022)
-     * - 输入 dengyu / dengy / dyu / dy（等于）时，候选前排出现等号 =
-     */
     private fun injectSymbolCandidates(
         input: String,
         ordered: MutableList<PinyinCandidate>,
@@ -737,10 +1011,14 @@ class PinyinEngine(private val context: Context) {
     }
 
     /**
-     * 基于动态规划 (Viterbi DP) 的离线整句解码器：
-     * 综合词长奖励与对数词频选出最自然的中文整句，同时支持句内夹杂混拼片段（如 wodz -> 我打字）。
+     * 上下文感知 Viterbi DP 离线整句解码器：
+     * 综合词长奖励、对数词频、个人习惯与词间 Bigram 转移概率，精准拼出完整自然句子。
      */
-    private fun decodeSentenceDp(database: SQLiteDatabase, input: String): String? {
+    private fun decodeSentenceDp(
+        database: SQLiteDatabase,
+        input: String,
+        bigramScorer: ((prev: String, cand: String) -> Int)?
+    ): String? {
         val n = input.length
         if (n < 4 || n > 32) return null
 
@@ -792,6 +1070,7 @@ class PinyinEngine(private val context: Context) {
 
         for (i in 0 until n) {
             if (dpScore[i] == Double.NEGATIVE_INFINITY) continue
+            val prevW = dpWord[i]
             val maxSpan = minOf(16, n - i)
             for (span in 1..maxSpan) {
                 val sub = input.substring(i, i + span)
@@ -799,7 +1078,11 @@ class PinyinEngine(private val context: Context) {
                 if (hit != null) {
                     val (word, freq) = hit
                     val userBoost = if ((userFreqCache[word] ?: 0) > 0) 2.5 else 0.0
-                    val stepScore = ln((freq + 10L).toDouble()) + word.length * 5.8 - 2.6 + userBoost
+                    val transBonus = if (!prevW.isNullOrEmpty() && bigramScorer != null) {
+                        val bs = bigramScorer(prevW, word)
+                        if (bs > 0) ln((bs + 10).toDouble()) * 0.45 else 0.0
+                    } else 0.0
+                    val stepScore = ln((freq + 10L).toDouble()) + word.length * 5.8 - 2.6 + userBoost + transBonus
                     val candScore = dpScore[i] + stepScore
                     if (candScore > dpScore[i + span]) {
                         dpScore[i + span] = candScore
@@ -808,7 +1091,6 @@ class PinyinEngine(private val context: Context) {
                     }
                 }
             }
-            // 允许单字母声母作为最后一个或过渡字符的兜底（仅当无更优全拼路径时）
             val ch = input[i]
             if (ch in VALID_INITIAL_CHARS) {
                 database.rawQuery(

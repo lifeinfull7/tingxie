@@ -57,6 +57,7 @@ import com.local.pureime.ui.KeyboardTheme
 import com.local.pureime.ui.MainActivity
 import com.local.pureime.ui.ToolbarCatalog
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 class PureInputMethodService : InputMethodService() {
 
@@ -121,6 +122,8 @@ class PureInputMethodService : InputMethodService() {
     private val predictExecutor = Executors.newSingleThreadExecutor()
     private val auxExecutor = Executors.newSingleThreadExecutor()
     private val voiceExecutor = Executors.newSingleThreadExecutor()
+    private val pinyinQueryGen = AtomicLong(0L)
+    private val predictQueryGen = AtomicLong(0L)
 
     private lateinit var pinyinEngine: PinyinEngine
     private lateinit var predictEngine: PredictEngine
@@ -219,6 +222,8 @@ class PureInputMethodService : InputMethodService() {
     private var expandedSelectedSyllable: String? = null
     private var expandedSyllableHints: List<String> = emptyList()
     private var sessionCommittedPrefix: String = ""
+    private var sessionAutoPhraseRaw: String = ""
+    private var sessionAutoPhraseSegCount: Int = 0
 
     // 九宫格数字键盘
     private lateinit var numpadOverlay: LinearLayout
@@ -776,6 +781,7 @@ class PureInputMethodService : InputMethodService() {
         CursorController.resetAnchor()
         showBodyPanel(BodyPanel.QWERTY)
         showIdleStatusView()
+        pinyinExecutor.execute { CryptoStore.flushPendingLearning(applicationContext) }
         uiHandler.removeCallbacks(idleReleaseRunnable)
         uiHandler.postDelayed(idleReleaseRunnable, 180_000L)
     }
@@ -789,7 +795,10 @@ class PureInputMethodService : InputMethodService() {
         stopCursorRepeat()
         voiceRecorder.cancelAndWipe()
         uiHandler.removeCallbacksAndMessages(null)
-        pinyinExecutor.execute { pinyinEngine.close() }
+        pinyinExecutor.execute {
+            CryptoStore.flushPendingLearning(applicationContext)
+            pinyinEngine.close()
+        }
         predictExecutor.execute { predictEngine.close() }
         auxExecutor.execute { translator.close() }
         voiceExecutor.execute { asrEngine.release() }
@@ -2046,23 +2055,61 @@ class PureInputMethodService : InputMethodService() {
                 val outWord = maybeConvertOutputText(rawWord)
                 val ic = currentInputConnection ?: return
                 val prev = lastCommittedWord
-                ic.commitText(outWord, 1)
+                commitSmartPrediction(ic, outWord)
                 if (!isSensitiveLocked) {
-                    pinyinExecutor.execute {
-                        CryptoStore.recordUserWord(applicationContext, rawWord)
-                        pinyinEngine.reloadUserFreq()
+                    val cleanLearn = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.')
+                    if (cleanLearn.isNotEmpty()) {
+                        pinyinExecutor.execute {
+                            CryptoStore.recordUserWord(applicationContext, cleanLearn)
+                            pinyinEngine.reloadUserFreq()
+                        }
                     }
-                    if (!prev.isNullOrEmpty()) {
+                    if (!prev.isNullOrEmpty() && rawWord != prev) {
                         predictExecutor.execute {
                             CryptoStore.recordUserBigram(applicationContext, prev, rawWord)
                             predictEngine.reloadUserData()
                         }
                     }
                 }
-                lastCommittedWord = rawWord
-                refreshPredictionsAsync(rawWord)
+                lastCommittedWord = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.').ifEmpty { rawWord }
+                refreshPredictionsAsync(lastCommittedWord)
             }
         }
+    }
+
+    /**
+     * 智能聊天联想上屏防重复处理：
+     * - 若前文是「怎么了」，点击「怎么了？」只补齐「？」（避免出现「怎么了怎么了？」）
+     * - 若前文是「怎么了」，点击「你怎么了？」自动替换末尾「怎么了」为「你怎么了？」
+     * - 其余正常续写（如「怎么回事？」「发生什么事情了？」「呀」）直接衔接上屏
+     */
+    private fun commitSmartPrediction(ic: android.view.inputmethod.InputConnection, outWord: String) {
+        val before = ic.getTextBeforeCursor(10, 0)?.toString().orEmpty()
+        val trailingAnchor = extractTrailingCjkShort(before)
+        if (trailingAnchor.length >= 2) {
+            val outCore = outWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.')
+            when {
+                outWord.startsWith(trailingAnchor) && outWord.length > trailingAnchor.length -> {
+                    ic.commitText(outWord.substring(trailingAnchor.length), 1)
+                    return
+                }
+                outCore.endsWith(trailingAnchor) && outCore.length > trailingAnchor.length -> {
+                    ic.deleteSurroundingText(trailingAnchor.length, 0)
+                    ic.commitText(outWord, 1)
+                    return
+                }
+            }
+        }
+        ic.commitText(outWord, 1)
+    }
+
+    private fun extractTrailingCjkShort(text: String): String {
+        val trimmed = text.trimEnd()
+        var start = trimmed.length
+        while (start > 0 && trimmed[start - 1] in '\u4e00'..'\u9fff' && (trimmed.length - start) < 6) {
+            start--
+        }
+        return trimmed.substring(start)
     }
 
     // ==================== 6. 统一切换主体覆盖面板（零闪烁） ====================
@@ -5239,6 +5286,7 @@ class PureInputMethodService : InputMethodService() {
     private fun updatePinyinCandidatesAsync() {
         val py = composingPinyin.toString()
         if (py.isEmpty()) {
+            pinyinQueryGen.incrementAndGet()
             activePinyinCandidates = emptyList()
             refreshStatusBar()
             refreshPredictionsAsync(lastCommittedWord)
@@ -5247,11 +5295,32 @@ class PureInputMethodService : InputMethodService() {
         val formattedForHost = pinyinEngine.segmentSyllables(py).joinToString("'")
         currentInputConnection?.setComposingText(formattedForHost.ifEmpty { py }, 1)
 
+        val gen = pinyinQueryGen.incrementAndGet()
+        val ctxBefore = if (!isSensitiveLocked) {
+            val hostBefore = currentInputConnection?.getTextBeforeCursor(12, 0)?.toString().orEmpty()
+            // 去掉当前 composingText，只保留光标前的真实上文
+            val stripped = if (formattedForHost.isNotEmpty() && hostBefore.endsWith(formattedForHost)) {
+                hostBefore.dropLast(formattedForHost.length)
+            } else {
+                hostBefore
+            }
+            if (stripped.isNotEmpty()) stripped else lastCommittedWord.orEmpty()
+        } else {
+            ""
+        }
+
         pinyinExecutor.execute {
-            val list = pinyinEngine.query(py, CANDIDATE_POOL_SIZE)
+            if (pinyinQueryGen.get() != gen) return@execute
+            val scorer: ((String, String) -> Int)? = if (!isSensitiveLocked) {
+                { prev, cand -> predictEngine.scoreTransition(prev, cand) }
+            } else {
+                null
+            }
+            val list = pinyinEngine.query(py, CANDIDATE_POOL_SIZE, ctxBefore, scorer)
+            if (pinyinQueryGen.get() != gen) return@execute
             val err = pinyinEngine.lastError
             uiHandler.post {
-                if (composingPinyin.toString() != py) return@post
+                if (pinyinQueryGen.get() != gen || composingPinyin.toString() != py) return@post
                 activePinyinCandidates = list
                 if (list.isEmpty() && !err.isNullOrEmpty()) {
                     flashStatus("词库异常: $err", currentTheme.statusDangerText)
@@ -5332,9 +5401,13 @@ class PureInputMethodService : InputMethodService() {
         }
 
         lastCommittedWord = rawWord
+        val combinedAutoPhrase = sessionAutoPhraseRaw + rawWord
+        val combinedSegCount = sessionAutoPhraseSegCount + 1
         composingPinyin.clear()
         if (remain.isNotEmpty()) {
             sessionCommittedPrefix = (sessionCommittedPrefix + outWord).takeLast(8)
+            sessionAutoPhraseRaw = combinedAutoPhrase.takeLast(8)
+            sessionAutoPhraseSegCount = combinedSegCount
             composingPinyin.append(remain)
             composingCursorPos = composingPinyin.length
             updatePinyinCandidatesAsync()
@@ -5342,7 +5415,22 @@ class PureInputMethodService : InputMethodService() {
                 refreshExpandedPinyinDataAsync()
             }
         } else {
+            // 若用户在一次连续拼音输入中逐段选词拼出了 2~6 字新词组，自动静默记入本地加密个人词库
+            if (!isSensitiveLocked && combinedSegCount >= 2 && combinedAutoPhrase.length in 2..6 &&
+                combinedAutoPhrase.all { it in '\u4e00'..'\u9fff' }
+            ) {
+                val learnedPhrase = combinedAutoPhrase
+                pinyinExecutor.execute {
+                    val tokens = pinyinEngine.inferPinyinTokens(learnedPhrase)
+                    if (tokens != null) {
+                        CryptoStore.learnAutoPhrase(applicationContext, learnedPhrase, tokens)
+                        pinyinEngine.reloadUserFreq()
+                    }
+                }
+            }
             sessionCommittedPrefix = ""
+            sessionAutoPhraseRaw = ""
+            sessionAutoPhraseSegCount = 0
             composingCursorPos = 0
             activePinyinCandidates = emptyList()
             expandedCandidates = emptyList()
@@ -5360,16 +5448,19 @@ class PureInputMethodService : InputMethodService() {
             if (!isEmojiSearchMode && isSensitiveLocked) showIdleStatusView()
             return
         }
-        val before = currentInputConnection?.getTextBeforeCursor(10, 0)?.toString().orEmpty()
+        val before = currentInputConnection?.getTextBeforeCursor(18, 0)?.toString().orEmpty()
         if (before.isEmpty() && anchorWord.isNullOrEmpty()) {
             showIdleStatusView()
             return
         }
 
+        val gen = predictQueryGen.incrementAndGet()
         predictExecutor.execute {
+            if (predictQueryGen.get() != gen) return@execute
             val preds = predictEngine.predict(before, anchorWord, 45)
+            if (predictQueryGen.get() != gen) return@execute
             uiHandler.post {
-                if (isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) return@post
+                if (predictQueryGen.get() != gen || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) return@post
                 if (preds.isEmpty()) {
                     showIdleStatusView()
                 } else {
@@ -5445,6 +5536,8 @@ class PureInputMethodService : InputMethodService() {
         }
         composingCursorPos = 0
         sessionCommittedPrefix = ""
+        sessionAutoPhraseRaw = ""
+        sessionAutoPhraseSegCount = 0
         activePinyinCandidates = emptyList()
         expandedCandidates = emptyList()
         expandedSelectedSyllable = null
