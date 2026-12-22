@@ -230,37 +230,79 @@ class PinyinEngine(private val context: Context) {
         return if (tokens.size == w.length) tokens else null
     }
 
+    /**
+     * 评分单个拼音切分块（优先更长完整音节、惩罚将复合韵母硬拆成零声母，如 tian 绝不拆为 ti'an，quna 切为 qu'na）。
+     */
+    private fun scoreSyllableToken(sub: String, startPos: Int, isLast: Boolean): Int {
+        val isFull = sub in VALID_SYLLABLES
+        if (isFull) {
+            var s = sub.length * sub.length * 40 - 100
+            // 词中出现零声母音节（a/e/o开头）给惩罚，优先把中间辅音归给后音节（qu'na 优于 qun'a，tian 优于 ti'an）
+            if (startPos > 0 && (sub[0] == 'a' || sub[0] == 'e' || sub[0] == 'o')) {
+                s -= 160
+            }
+            return s
+        }
+        if (sub in TWO_CHAR_INITIALS) return -140
+        if (isLast && sub.length >= 2 && sub in VALID_PREFIXES) return -110 + sub.length * 10
+        if (sub.length == 1 && sub[0] in VALID_INITIAL_CHARS) return -180
+        return -400
+    }
+
+    /**
+     * 最优动态规划音节切分器：O(N) 复杂度，支持任意长度连续长句（如 jintianzuochequna -> jin'tian'zuo'che'qu'na）
+     * 以及简全混拼（如 dzi -> d'zi, zhug -> zhu'g）。
+     */
     fun segmentSyllables(rawInput: String): List<String> {
         val s = rawInput.lowercase().filter { it in 'a'..'z' }
-        if (s.isEmpty()) return emptyList()
-        val mixed = generateMixedSegmentations(s, maxSegments = 8, maxResults = 1)
-        if (mixed.isNotEmpty()) {
-            return mixed[0]
-        }
-        val result = ArrayList<String>()
-        var pos = 0
-        while (pos < s.length) {
-            var matched: String? = null
-            val maxLen = minOf(6, s.length - pos)
-            for (len in maxLen downTo 1) {
-                val sub = s.substring(pos, pos + len)
-                if (sub in VALID_SYLLABLES) {
-                    matched = sub
-                    break
+        val n = s.length
+        if (n == 0) return emptyList()
+
+        val dp = IntArray(n + 1) { Int.MIN_VALUE / 4 }
+        val prev = IntArray(n + 1) { -1 }
+        dp[0] = 0
+
+        for (i in 0 until n) {
+            if (dp[i] <= Int.MIN_VALUE / 8) continue
+            val maxTok = minOf(6, n - i)
+            var matchedAnyValid = false
+            if (s[i] in VALID_INITIAL_CHARS) {
+                for (tokLen in maxTok downTo 1) {
+                    val sub = s.substring(i, i + tokLen)
+                    val isLast = (i + tokLen == n)
+                    val isValid = (sub in VALID_SYLLABLES) ||
+                        (sub in TWO_CHAR_INITIALS) ||
+                        (tokLen == 1) ||
+                        (isLast && sub in VALID_PREFIXES)
+                    if (!isValid) continue
+                    matchedAnyValid = true
+                    val cand = dp[i] + scoreSyllableToken(sub, i, isLast)
+                    if (cand > dp[i + tokLen]) {
+                        dp[i + tokLen] = cand
+                        prev[i + tokLen] = i
+                    }
                 }
             }
-            if (matched != null) {
-                result.add(matched)
-                pos += matched.length
-            } else if (pos + 2 <= s.length && s.substring(pos, pos + 2) in TWO_CHAR_INITIALS) {
-                result.add(s.substring(pos, pos + 2))
-                pos += 2
-            } else {
-                result.add(s[pos].toString())
-                pos++
+            if (!matchedAnyValid) {
+                val cand = dp[i] - 500
+                if (cand > dp[i + 1]) {
+                    dp[i + 1] = cand
+                    prev[i + 1] = i
+                }
             }
         }
-        return result
+
+        if (prev[n] < 0) return listOf(s)
+        val out = ArrayList<String>()
+        var cur = n
+        while (cur > 0) {
+            val p = prev[cur]
+            if (p < 0) break
+            out.add(s.substring(p, cur))
+            cur = p
+        }
+        out.reverse()
+        return out
     }
 
     fun formatComposingWithCursor(rawInput: String, cursorPos: Int): String {
@@ -488,11 +530,10 @@ class PinyinEngine(private val context: Context) {
         val results = ArrayList<Pair<Int, List<String>>>()
         val current = ArrayList<String>()
 
-        fun dfs(pos: Int, fullSylCount: Int) {
+        fun dfs(pos: Int, accScore: Int) {
             if (results.size >= 48) return
             if (pos == len) {
-                val score = fullSylCount * 100 - current.size * 15
-                results.add(score to ArrayList(current))
+                results.add(accScore to ArrayList(current))
                 return
             }
             if (current.size >= maxSegments) return
@@ -513,8 +554,9 @@ class PinyinEngine(private val context: Context) {
                 }
                 if (!isValidToken) continue
 
+                val tokScore = scoreSyllableToken(sub, pos, isLast)
                 current.add(sub)
-                dfs(pos + tokLen, fullSylCount + if (isFull) 1 else 0)
+                dfs(pos + tokLen, accScore + tokScore)
                 current.removeAt(current.size - 1)
             }
         }
@@ -759,7 +801,7 @@ class PinyinEngine(private val context: Context) {
         }
 
         // 1.8 智能拼写纠错（错字母/漏字母/按反/重复键：如 nihoa->你好, nihsp->你好, znmele->怎么了, shmo->什么）
-        if (input.length in 3..14 && exactFullHits < 3) {
+        if (input.length in 3..14 && exactFullHits == 0 && (!isValidFullPinyinString(input) || input.length <= 6)) {
             val typoFixes = generateTypoCorrectedFullPinyins(input, maxCandidates = 14)
             for ((tIdx, fixedPy) in typoFixes.withIndex()) {
                 val penalty = tIdx.toLong() * 12_000_000L
@@ -1027,25 +1069,25 @@ class PinyinEngine(private val context: Context) {
         val dpWord = arrayOfNulls<String>(n + 1)
         dpScore[0] = 0.0
 
-        val exactCache = HashMap<String, Pair<String, Long>?>()
+        val exactCache = HashMap<String, List<Pair<String, Long>>>()
 
-        fun lookupTopExact(sub: String): Pair<String, Long>? {
-            if (exactCache.containsKey(sub)) return exactCache[sub]
-            var hit: Pair<String, Long>? = null
+        fun lookupTopExacts(sub: String): List<Pair<String, Long>> {
+            exactCache[sub]?.let { return it }
+            val hits = ArrayList<Pair<String, Long>>(3)
             database.rawQuery(
-                "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 1",
+                "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 3",
                 arrayOf(sub)
             ).use { c ->
-                if (c.moveToFirst()) {
-                    hit = c.getString(0) to c.getLong(1)
+                while (c.moveToNext()) {
+                    hits.add(c.getString(0) to c.getLong(1))
                 }
             }
-            exactCache[sub] = hit
-            return hit
+            exactCache[sub] = hits
+            return hits
         }
 
         fun lookupTopMixed(sub: String): Pair<String, Long>? {
-            if (!hasPySpacedColumn || sub.length !in 3..10) return null
+            if (!hasPySpacedColumn || sub.length !in 3..8) return null
             val segs = generateMixedSegmentations(sub, maxSegments = 4, maxResults = 2)
             for (seg in segs) {
                 if (seg.size < 2) continue
@@ -1068,29 +1110,63 @@ class PinyinEngine(private val context: Context) {
             return null
         }
 
+        // 标准负对数概率打分：每多切分一段必定承担切词代价，多字完整词天然胜过碎单字
+        fun scoreWordTransition(prevW: String?, word: String, freq: Long, extraPenalty: Double): Double {
+            val safeFreq = freq.coerceAtLeast(1L).toDouble()
+            val logProb = ln(safeFreq / 15_000_000.0).coerceAtMost(-1.0)
+            val segCost = -3.2
+            val cohesionBonus = (word.length - 1).coerceAtLeast(0) * 0.85
+            val userBoost = if ((userFreqCache[word] ?: 0) > 0) 1.4 else 0.0
+            val transBonus = if (!prevW.isNullOrEmpty() && bigramScorer != null) {
+                val bs = bigramScorer(prevW, word)
+                if (bs > 0) minOf(4.2, ln((bs + 10).toDouble()) * 0.32) else 0.0
+            } else 0.0
+            return logProb + segCost + cohesionBonus + userBoost + transBonus + extraPenalty
+        }
+
         for (i in 0 until n) {
             if (dpScore[i] == Double.NEGATIVE_INFINITY) continue
             val prevW = dpWord[i]
-            val maxSpan = minOf(16, n - i)
+            val maxSpan = minOf(18, n - i)
             for (span in 1..maxSpan) {
                 val sub = input.substring(i, i + span)
-                val hit = lookupTopExact(sub) ?: if (span in 3..8) lookupTopMixed(sub) else null
-                if (hit != null) {
-                    val (word, freq) = hit
-                    val userBoost = if ((userFreqCache[word] ?: 0) > 0) 2.5 else 0.0
-                    val transBonus = if (!prevW.isNullOrEmpty() && bigramScorer != null) {
-                        val bs = bigramScorer(prevW, word)
-                        if (bs > 0) ln((bs + 10).toDouble()) * 0.45 else 0.0
+                val exactHits = lookupTopExacts(sub)
+                if (exactHits.isNotEmpty()) {
+                    // 词中零声母单字（如把 tian 拆为 ti+an）额外惩罚，防止碎拆
+                    val zeroInitPen = if (i > 0 && span <= 3 && (sub[0] == 'a' || sub[0] == 'e' || sub[0] == 'o') && exactHits[0].first.length == 1) {
+                        -2.2
                     } else 0.0
-                    val stepScore = ln((freq + 10L).toDouble()) + word.length * 5.8 - 2.6 + userBoost + transBonus
-                    val candScore = dpScore[i] + stepScore
-                    if (candScore > dpScore[i + span]) {
-                        dpScore[i + span] = candScore
-                        dpPrev[i + span] = i
-                        dpWord[i + span] = word
+                    var bestStep = Double.NEGATIVE_INFINITY
+                    var bestWord: String? = null
+                    for ((w, f) in exactHits) {
+                        val sc = scoreWordTransition(prevW, w, f, zeroInitPen)
+                        if (sc > bestStep) {
+                            bestStep = sc
+                            bestWord = w
+                        }
+                    }
+                    if (bestWord != null) {
+                        val candScore = dpScore[i] + bestStep
+                        if (candScore > dpScore[i + span]) {
+                            dpScore[i + span] = candScore
+                            dpPrev[i + span] = i
+                            dpWord[i + span] = bestWord
+                        }
+                    }
+                } else if (span in 3..8) {
+                    val mixedHit = lookupTopMixed(sub)
+                    if (mixedHit != null) {
+                        val (w, f) = mixedHit
+                        val candScore = dpScore[i] + scoreWordTransition(prevW, w, f, extraPenalty = -4.5)
+                        if (candScore > dpScore[i + span]) {
+                            dpScore[i + span] = candScore
+                            dpPrev[i + span] = i
+                            dpWord[i + span] = w
+                        }
                     }
                 }
             }
+            // 单字母声母强惩罚兜底（仅用于无任何完整音节能覆盖该字符时，绝不打断完整词）
             val ch = input[i]
             if (ch in VALID_INITIAL_CHARS) {
                 database.rawQuery(
@@ -1100,7 +1176,7 @@ class PinyinEngine(private val context: Context) {
                     if (c.moveToFirst()) {
                         val w = c.getString(0)
                         val f = c.getLong(1)
-                        val candScore = dpScore[i] + ln((f + 10L).toDouble()) - 7.0
+                        val candScore = dpScore[i] + scoreWordTransition(prevW, w, f, extraPenalty = -14.5)
                         if (candScore > dpScore[i + 1]) {
                             dpScore[i + 1] = candScore
                             dpPrev[i + 1] = i

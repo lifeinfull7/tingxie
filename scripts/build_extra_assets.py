@@ -936,52 +936,155 @@ def clean_ecdict_translation(trans_raw):
 
 
 def fetch_ecdict_pairs(max_entries=55000):
-    """拉取开源 skywind3000/ECDICT 精简版/完整版高频英汉词典"""
+    """拉取开源 skywind3000/ECDICT 完整版高频英汉词典（彻底修复之前误读50词示例ecdict.mini.csv的问题）"""
     if SKIP_NETWORK:
         return []
-    ecdict_urls = [
-        "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.mini.csv",
-        "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv",
-    ]
-    raw_csv = None
-    for u in ecdict_urls:
-        try:
-            print(f"[ecdict] Fetching {u} ...")
-            req = urllib.request.Request(u, headers={"User-Agent": "TingxieIME-Builder/1.0"})
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                raw_csv = resp.read().decode("utf-8", errors="ignore")
-            if raw_csv and "word,phonetic" in raw_csv[:200]:
-                break
-        except Exception as e:
-            print(f"[ecdict] Warn fetch {u} failed: {e}")
 
-    if not raw_csv:
-        return []
+    import zipfile as _zipfile
+
+    tmp_csv = "/tmp/ecdict_full.csv"
+    tmp_zip = "/tmp/ecdict_release.zip"
+    tmp_db = "/tmp/ecdict_release.db"
+    gh_token = os.environ.get("GITHUB_TOKEN", "")
+
+    def curl_download(url, dest):
+        cmd = ["curl", "-L", "--fail", "--retry", "3", "--retry-delay", "3", "--max-time", "180", "-o", dest, url]
+        if gh_token and "github.com" in url:
+            cmd.insert(1, f"Authorization: Bearer {gh_token}")
+            cmd.insert(1, "-H")
+        subprocess.run(cmd, check=True)
+
+    def parse_csv_file(path):
+        rows = []
+        with open(path, "r", encoding="utf-8-sig", errors="ignore", newline="") as f:
+            reader = csv.DictReader(f)
+            for item in reader:
+                word = (item.get("word") or "").strip()
+                if not word or len(word) > 28 or not re.match(r"^[A-Za-z][A-Za-z0-9 '-]*$", word):
+                    continue
+                zh = clean_ecdict_translation(item.get("translation") or "")
+                if not zh:
+                    continue
+                score = 100
+                try:
+                    collins = int(item.get("collins") or 0)
+                    oxford = int(item.get("oxford") or 0)
+                    bnc = int(item.get("bnc") or 0)
+                    frq = int(item.get("frq") or 0)
+                    score += collins * 2000 + oxford * 3000
+                    if bnc > 0:
+                        score += max(0, 20000 - bnc)
+                    if frq > 0:
+                        score += max(0, 20000 - frq)
+                except Exception:
+                    pass
+                rows.append((word.lower(), zh, score))
+        return rows
+
+    def parse_sqlite_file(path):
+        rows = []
+        conn = sqlite3.connect(path)
+        try:
+            cur = conn.execute("SELECT word, translation, collins, oxford, bnc, frq FROM stardict")
+            for word, trans, collins, oxford, bnc, frq in cur:
+                w = (word or "").strip()
+                if not w or len(w) > 28 or not re.match(r"^[A-Za-z][A-Za-z0-9 '-]*$", w):
+                    continue
+                zh = clean_ecdict_translation(trans or "")
+                if not zh:
+                    continue
+                score = 100
+                try:
+                    c_v = int(collins or 0)
+                    o_v = int(oxford or 0)
+                    b_v = int(bnc or 0)
+                    f_v = int(frq or 0)
+                    score += c_v * 2000 + o_v * 3000
+                    if b_v > 0:
+                        score += max(0, 20000 - b_v)
+                    if f_v > 0:
+                        score += max(0, 20000 - f_v)
+                except Exception:
+                    pass
+                rows.append((w.lower(), zh, score))
+        finally:
+            conn.close()
+        return rows
 
     rows = []
-    reader = csv.DictReader(io.StringIO(raw_csv))
-    for item in reader:
-        word = (item.get("word") or "").strip()
-        if not word or len(word) > 28 or not re.match(r"^[A-Za-z][A-Za-z0-9 '-]*$", word):
-            continue
-        zh = clean_ecdict_translation(item.get("translation") or "")
-        if not zh:
-            continue
-        # 计算词频优先级（collins / oxford / bnc / frq）
-        score = 100
+    # 1. 优先直接拉取完整版 ecdict.csv（约 77 万词条，要求提取数 >= 20000 才算成功）
+    csv_urls = [
+        "https://raw.githubusercontent.com/skywind3000/ECDICT/master/ecdict.csv",
+        "https://github.com/skywind3000/ECDICT/raw/master/ecdict.csv",
+    ]
+    for u in csv_urls:
         try:
-            collins = int(item.get("collins") or 0)
-            oxford = int(item.get("oxford") or 0)
-            bnc = int(item.get("bnc") or 0)
-            frq = int(item.get("frq") or 0)
-            score += collins * 2000 + oxford * 3000
-            if bnc > 0:
-                score += max(0, 20000 - bnc)
-            if frq > 0:
-                score += max(0, 20000 - frq)
-        except Exception:
-            pass
-        rows.append((word.lower(), zh, score))
+            print(f"[ecdict] Downloading full CSV: {u} ...")
+            curl_download(u, tmp_csv)
+            if os.path.exists(tmp_csv) and os.path.getsize(tmp_csv) > 2_000_000:
+                rows = parse_csv_file(tmp_csv)
+                if len(rows) >= 20000:
+                    break
+        except Exception as e:
+            print(f"[ecdict] Warn CSV fetch {u} failed: {e}")
+
+    # 2. 兜底：拉取 ECDICT Releases 的 zip 压缩包（ecdict-sqlite-28.zip 或含 csv 的 zip）
+    if len(rows) < 20000:
+        zip_urls = [
+            "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip",
+        ]
+        try:
+            headers = {"Accept": "application/vnd.github+json", "User-Agent": "TingxieIME-Builder"}
+            if gh_token:
+                headers["Authorization"] = f"Bearer {gh_token}"
+            req = urllib.request.Request(
+                "https://api.github.com/repos/skywind3000/ECDICT/releases/latest",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                rel = json.loads(resp.read().decode("utf-8"))
+                for asset in rel.get("assets", []):
+                    aname = (asset.get("name") or "").lower()
+                    if aname.endswith(".zip") and ("sqlite" in aname or "csv" in aname):
+                        url = asset.get("browser_download_url")
+                        if url and url not in zip_urls:
+                            zip_urls.insert(0, url)
+        except Exception as e:
+            print(f"[ecdict] Warn release lookup failed: {e}")
+
+        for zu in zip_urls:
+            try:
+                print(f"[ecdict] Downloading release archive: {zu} ...")
+                curl_download(zu, tmp_zip)
+                with _zipfile.ZipFile(tmp_zip, "r") as zf:
+                    for member in zf.namelist():
+                        ml = member.lower()
+                        if ml.endswith(".csv"):
+                            with zf.open(member) as src, open(tmp_csv, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            rows = parse_csv_file(tmp_csv)
+                            if len(rows) >= 20000:
+                                break
+                        elif ml.endswith(".db") or ml.endswith(".sqlite"):
+                            with zf.open(member) as src, open(tmp_db, "wb") as dst:
+                                shutil.copyfileobj(src, dst)
+                            rows = parse_sqlite_file(tmp_db)
+                            if len(rows) >= 20000:
+                                break
+                if len(rows) >= 20000:
+                    break
+            except Exception as e:
+                print(f"[ecdict] Warn zip fetch {zu} failed: {e}")
+
+    for fp in (tmp_csv, tmp_zip, tmp_db):
+        if os.path.exists(fp):
+            try:
+                os.remove(fp)
+            except Exception:
+                pass
+
+    if not rows:
+        return []
 
     rows.sort(key=lambda x: x[2], reverse=True)
     selected = rows[:max_entries]

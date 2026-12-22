@@ -56,6 +56,7 @@ import com.local.pureime.translate.TransLang
 import com.local.pureime.ui.KeyboardTheme
 import com.local.pureime.ui.MainActivity
 import com.local.pureime.ui.ToolbarCatalog
+import java.text.BreakIterator
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
@@ -535,6 +536,9 @@ class PureInputMethodService : InputMethodService() {
         auxExecutor.execute {
             emojiEngine.ensureLoaded()
             translator.ensureOpen()
+            if (isTraditionalInput) {
+                translator.preloadOpenCc(toTraditional = true)
+            }
         }
     }
 
@@ -687,6 +691,9 @@ class PureInputMethodService : InputMethodService() {
         voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
         decoyClipboardGuard = settings.decoyClipboardGuard
         isTraditionalInput = settings.traditionalInput
+        if (isTraditionalInput) {
+            auxExecutor.execute { translator.preloadOpenCc(toTraditional = true) }
+        }
         val desiredTheme = KeyboardTheme.byId(settings.themeId)
         val desiredToolbar = ToolbarCatalog.sanitize(settings.toolbarIds)
         if (::tbCustomStrip.isInitialized && desiredToolbar != enabledToolbarIds) {
@@ -1009,6 +1016,9 @@ class PureInputMethodService : InputMethodService() {
         isTraditionalInput = !isTraditionalInput
         val cur = CryptoStore.loadSettings(this)
         CryptoStore.saveSettings(this, cur.copy(traditionalInput = isTraditionalInput))
+        if (isTraditionalInput) {
+            auxExecutor.execute { translator.preloadOpenCc(toTraditional = true) }
+        }
         refreshMoreToolsGridVisuals()
         updateToolbarIconTints()
         refreshStatusBar()
@@ -1620,9 +1630,27 @@ class PureInputMethodService : InputMethodService() {
         val queryInput = if (!filterSyl.isNullOrEmpty()) filterSyl else rawPy
         refreshExpandedTopBar()
 
+        val formattedHost = pinyinEngine.segmentSyllables(rawPy).joinToString("'")
+        val ctxBefore = if (!isSensitiveLocked) {
+            val hostBefore = currentInputConnection?.getTextBeforeCursor(12, 0)?.toString().orEmpty()
+            val stripped = if (formattedHost.isNotEmpty() && hostBefore.endsWith(formattedHost)) {
+                hostBefore.dropLast(formattedHost.length)
+            } else {
+                hostBefore
+            }
+            if (stripped.isNotEmpty()) stripped else lastCommittedWord.orEmpty()
+        } else {
+            ""
+        }
+
         pinyinExecutor.execute {
             val hints = pinyinEngine.generateSyllableHints(rawPy, 10)
-            val list = pinyinEngine.query(queryInput, EXPANDED_QUERY_LIMIT)
+            val scorer: ((String, String) -> Int)? = if (!isSensitiveLocked) {
+                { prev, cand -> predictEngine.scoreTransition(prev, cand) }
+            } else {
+                null
+            }
+            val list = pinyinEngine.query(queryInput, EXPANDED_QUERY_LIMIT, ctxBefore, scorer)
             val pageStarts = computeExpandedPageStarts(list)
             uiHandler.post {
                 if (composingPinyin.toString() != rawPy) return@post
@@ -1787,11 +1815,26 @@ class PureInputMethodService : InputMethodService() {
         if (dataIdx !in expandedCandidates.indices) return
         val cand = expandedCandidates[dataIdx]
 
-        // 如果当前是通过左侧某个音节筛选出的单字/词，消费对应音节长度（若前缀匹配）或整个拼音
+        // 如果当前是通过左侧某个音节筛选出的单字/词，优先精准消费首音节长度（兼容平翘舌/前后鼻音模糊筛选，绝不遗留残字）
         val adjustedCand = if (!expandedSelectedSyllable.isNullOrEmpty()) {
             val syl = expandedSelectedSyllable!!
             val raw = composingPinyin.toString()
-            val consume = if (raw.startsWith(syl)) syl.length else minOf(cand.consumedLen, raw.length)
+            val segs = pinyinEngine.segmentSyllables(raw)
+            val firstSeg = segs.firstOrNull().orEmpty()
+            val consume = when {
+                raw.startsWith(syl) -> syl.length
+                firstSeg.isNotEmpty() && (
+                    firstSeg.startsWith(syl) || syl.startsWith(firstSeg) ||
+                        firstSeg.take(1) == syl.take(1) ||
+                        (firstSeg.startsWith("zh") && syl.startsWith("sh")) ||
+                        (firstSeg.startsWith("sh") && syl.startsWith("zh")) ||
+                        (firstSeg.startsWith("zh") && syl.startsWith("ch")) ||
+                        (firstSeg.startsWith("ch") && syl.startsWith("zh")) ||
+                        (firstSeg.startsWith("n") && syl.startsWith("l")) ||
+                        (firstSeg.startsWith("l") && syl.startsWith("n"))
+                    ) -> firstSeg.length
+                else -> minOf(cand.consumedLen, raw.length)
+            }
             cand.copy(consumedLen = consume)
         } else {
             cand
@@ -2392,7 +2435,6 @@ class PureInputMethodService : InputMethodService() {
         if (activePanel == BodyPanel.CURSOR_EDIT) {
             uiHandler.postDelayed({ refreshCursorPreview() }, 35L)
         }
-        flashStatus("已安全粘贴最近复制(${latest.text.length}字)", currentTheme.statusNormalText)
     }
 
     private fun buildCursorEditOverlay() {
@@ -5201,13 +5243,45 @@ class PureInputMethodService : InputMethodService() {
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
-            val deleteCount = if (repeatCount >= 32) 2 else 1
-            ic.deleteSurroundingText(deleteCount, 0)
+            val graphemeSteps = if (repeatCount >= 32) 2 else 1
+            val before = ic.getTextBeforeCursor(24, 0)?.toString().orEmpty()
+            val delUtf16Len = if (before.isNotEmpty()) {
+                computeTrailingGraphemeUtf16Len(before, graphemeSteps)
+            } else {
+                graphemeSteps
+            }
+            ic.deleteSurroundingText(delUtf16Len, 0)
         }
         lastCommittedWord = null
         sessionCommittedPrefix = ""
         if (refreshPredictAfter && activePanel == BodyPanel.QWERTY) {
             refreshPredictionsAsync(null)
+        }
+    }
+
+    /**
+     * 按完整字素簇 (Grapheme Cluster) 计算末尾 N 个字符/表情的实际 UTF-16 长度，
+     * 确保 ❤️、😀、🇸🇬、❤️‍🔥 等多码元/ZWJ 复合表情按一次 ⌫ 即完整删除不裂开。
+     */
+    private fun computeTrailingGraphemeUtf16Len(text: String, graphemeCount: Int): Int {
+        if (text.isEmpty()) return 1
+        return try {
+            val it = BreakIterator.getCharacterInstance()
+            it.setText(text)
+            var pos = text.length
+            var steps = 0
+            while (steps < graphemeCount && pos > 0) {
+                val prev = it.preceding(pos)
+                if (prev == BreakIterator.DONE) {
+                    pos = 0
+                    break
+                }
+                pos = prev
+                steps++
+            }
+            (text.length - pos).coerceAtLeast(1)
+        } catch (_: Exception) {
+            minOf(graphemeCount, text.length)
         }
     }
 

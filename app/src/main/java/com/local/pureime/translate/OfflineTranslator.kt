@@ -98,6 +98,10 @@ class OfflineTranslator(private val context: Context) {
         }
     }
 
+    fun preloadOpenCc(toTraditional: Boolean) {
+        ensureOpenCcLoaded(toTraditional)
+    }
+
     fun convertSimplifiedTraditional(text: String, toTraditional: Boolean): String {
         if (text.isEmpty()) return ""
         val (map, maxLen) = ensureOpenCcLoaded(toTraditional)

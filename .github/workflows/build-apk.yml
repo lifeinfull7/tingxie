@@ -33,6 +33,8 @@ jobs:
         run: python3 scripts/build_dicts.py
 
       - name: Build Full Emoji Catalog & Offline CN-TW/CN-EN Translation DBs
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/build_extra_assets.py
 
       - name: Verify All Offline SQLite Databases Before Packaging
@@ -60,7 +62,7 @@ jobs:
           st_cnt = t.execute("SELECT COUNT(*) FROM opencc_st").fetchone()[0]
           ph_cnt = t.execute("SELECT COUNT(*) FROM phrases").fetchone()[0]
           dt_cnt = t.execute("SELECT COUNT(*) FROM dict_entries").fetchone()[0]
-          assert st_cnt >= 100 and ph_cnt >= 180 and dt_cnt >= 500
+          assert st_cnt >= 100 and ph_cnt >= 180 and dt_cnt >= 20000, f'ECDICT missing: dt_cnt={dt_cnt}'
           print(f"OK: pinyin={cnt}, predict={bcnt}, emoji={ecnt}, opencc_st={st_cnt}, phrases={ph_cnt}, dict={dt_cnt}")
           PY
 
@@ -88,6 +90,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: TingxieIME-v1.0.23-arm64-apk
+          name: TingxieIME-v1.0.24-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
