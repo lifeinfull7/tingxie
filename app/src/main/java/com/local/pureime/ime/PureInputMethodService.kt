@@ -399,6 +399,7 @@ class PureInputMethodService : InputMethodService() {
 
     private val composingPinyin = StringBuilder()
     private var composingCursorPos = 0
+    private var lastComposingSetMs = 0L
     private var lastCommittedWord: String? = null
     private var cachedPhrases: List<String> = emptyList()
     private var cachedBlacklist: Set<String> = SensitiveDetector.DEFAULT_SENSITIVE_PACKAGES
@@ -550,8 +551,7 @@ class PureInputMethodService : InputMethodService() {
         super.onComputeInsets(outInsets)
         if (!::keyboardShell.isInitialized || !::topCandidateSlot.isInitialized) return
         if (keyboardShell.height <= 0) return
-        val hasTopStrip = (::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE) ||
-            (::pyExpTopBar.isInitialized && pyExpTopBar.visibility == View.VISIBLE)
+        val hasTopStrip = ::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE
         val anchorView: View = if (hasTopStrip) topCandidateSlot else keyboardShell
         anchorView.getLocationInWindow(tmpInsetsLoc)
         val topInWindow = tmpInsetsLoc[1]
@@ -629,7 +629,7 @@ class PureInputMethodService : InputMethodService() {
         bodyStack.addView(keyboardRowsContainer)
 
         buildPinyinExpandedOverlay()
-        topCandidateSlot.addView(pyExpTopBar)
+        topBarFrame.addView(pyExpTopBar)
         bodyStack.addView(pinyinExpandedOverlay)
 
         buildNumpadOverlay()
@@ -783,6 +783,25 @@ class PureInputMethodService : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         CursorController.onHostSelectionUpdated(currentInputConnection, newSelStart, newSelEnd, isCursorSelectMode)
+        // 若宿主输入框被外部清空或手动点移光标导致 composing 已被撤销，自动同步清空本地残留拼音防止卡死打不出字
+        if (composingPinyin.isNotEmpty() &&
+            candidatesStart == -1 &&
+            candidatesEnd == -1 &&
+            SystemClock.uptimeMillis() - lastComposingSetMs > 180L
+        ) {
+            composingPinyin.clear()
+            composingCursorPos = 0
+            sessionCommittedPrefix = ""
+            sessionAutoPhraseRaw = ""
+            sessionAutoPhraseSegCount = 0
+            activePinyinCandidates = emptyList()
+            expandedCandidates = emptyList()
+            expandedSelectedSyllable = null
+            if (activePanel == BodyPanel.PINYIN_EXPANDED) {
+                showBodyPanel(BodyPanel.QWERTY)
+            }
+            showIdleStatusView()
+        }
         if (activePanel == BodyPanel.CURSOR_EDIT) {
             refreshCursorPreview()
         }
@@ -1395,12 +1414,12 @@ class PureInputMethodService : InputMethodService() {
     // ==================== 4. 需求3：分栏式拼音候选词面板 ====================
 
     private fun buildPinyinExpandedOverlay() {
-        // 顶部拼音条（置于 topCandidateSlot 内，参考百度展开态顶部 zhu'g 条，不挤占下方大候选框架空间）
+        // 顶部拼音条（置于 topBarFrame 内与候选栏同排原位切换，展开大候选框时零高度跳变、零闪动）
         pyExpTopBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
-            setPadding(dp(10), dp(2), dp(6), dp(2))
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setPadding(dp(8), dp(2), dp(6), dp(2))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -1593,8 +1612,17 @@ class PureInputMethodService : InputMethodService() {
         if (composingPinyin.isEmpty()) return
         expandedSelectedSyllable = null
         expandedPageIndex = 0
-        showBodyPanel(BodyPanel.PINYIN_EXPANDED)
+        // 展开前用当前内存中的候选词立即同帧预渲染，彻底消除异步查库期间的白屏/闪动
+        val rawPy = composingPinyin.toString()
+        expandedSyllableHints = pinyinEngine.generateSyllableHints(rawPy, 10)
+        if (activePinyinCandidates.isNotEmpty()) {
+            expandedCandidates = activePinyinCandidates
+            expandedPageStarts = computeExpandedPageStarts(activePinyinCandidates)
+        }
         refreshExpandedTopBar()
+        renderExpandedLeftHints()
+        renderExpandedGridPage()
+        showBodyPanel(BodyPanel.PINYIN_EXPANDED)
         refreshExpandedPinyinDataAsync()
     }
 
@@ -2330,27 +2358,27 @@ class PureInputMethodService : InputMethodService() {
         activePanel = panel
         if (!::keyboardRowsContainer.isInitialized) return
 
-        // 展开候选框架占满原工具栏+键盘全高(256dp)，定制工具栏与剪贴板为紧凑224dp，其余锁死212dp
+        // 所有面板严格锁死同一主体高度(212dp)，且 topBarFrame 始终常驻不隐藏：
+        // 展开大候选栏、打开剪贴板均实现 0px 窗口高度变化与 0px Insets 跳变，彻底根治闪动
         val isExpandedPinyin = panel == BodyPanel.PINYIN_EXPANDED
-        if (::topBarFrame.isInitialized) {
-            topBarFrame.visibility = if (isExpandedPinyin) View.GONE else View.VISIBLE
+        if (::topBarFrame.isInitialized && topBarFrame.visibility != View.VISIBLE) {
+            topBarFrame.visibility = View.VISIBLE
         }
         if (::pyExpTopBar.isInitialized) {
-            pyExpTopBar.visibility = if (isExpandedPinyin) View.VISIBLE else View.GONE
-        }
-        if (isExpandedPinyin && ::predictionRowWrapper.isInitialized) {
-            predictionRowWrapper.visibility = View.GONE
-        }
-
-        val targetBodyHeight = when (panel) {
-            BodyPanel.PINYIN_EXPANDED -> dp(EXPANDED_BODY_HEIGHT_DP)
-            BodyPanel.TOOLBAR_CUSTOMIZE, BodyPanel.CLIPBOARD -> dp(COMPACT_LIST_BODY_HEIGHT_DP)
-            else -> dp(STANDARD_BODY_HEIGHT_DP)
-        }
-        val bodyLp = bodyStack.layoutParams
-        if (bodyLp != null && bodyLp.height != targetBodyHeight) {
-            bodyLp.height = targetBodyHeight
-            bodyStack.layoutParams = bodyLp
+            if (isExpandedPinyin) {
+                iconToolbar.visibility = View.GONE
+                candidateRowWrapper.visibility = View.GONE
+                predictionRowWrapper.visibility = View.GONE
+                transientStatusRow.visibility = View.GONE
+                pyExpTopBar.visibility = View.VISIBLE
+            } else {
+                pyExpTopBar.visibility = View.GONE
+                if (panel == BodyPanel.QWERTY && composingPinyin.isNotEmpty() && !isEmojiSearchMode && !voiceRecorder.isActive() && !isTranscribing) {
+                    iconToolbar.visibility = View.GONE
+                    predictionRowWrapper.visibility = View.GONE
+                    candidateRowWrapper.visibility = View.VISIBLE
+                }
+            }
         }
 
         keyboardRowsContainer.visibility = if (panel == BodyPanel.QWERTY) View.VISIBLE else View.INVISIBLE
@@ -4051,8 +4079,16 @@ class PureInputMethodService : InputMethodService() {
         updateClipboardGuardBtn()
         val t = currentTheme
 
+        // 先立即渲染本地加密库首帧（零阻塞防闪动），同时后台异步检查系统板是否有外部新复制
         if (decoyClipboardGuard) {
-            EncryptedClipboardManager.interceptSystemClipboardIfNeeded(this)
+            auxExecutor.execute {
+                val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(applicationContext)
+                if (caught) {
+                    uiHandler.post {
+                        if (activePanel == BodyPanel.CLIPBOARD) renderClipboardVaultList()
+                    }
+                }
+            }
         }
 
         cachedVaultClips = EncryptedClipboardManager.loadHistory(this)
@@ -4608,7 +4644,7 @@ class PureInputMethodService : InputMethodService() {
 
         if (::pinyinExpandedOverlay.isInitialized) {
             pinyinExpandedOverlay.setBackgroundColor(Color.parseColor(theme.rootBg))
-            pyExpTopBar.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+            pyExpTopBar.setBackgroundColor(Color.parseColor(theme.rootBg))
             pyExpComposingView.setTextColor(Color.parseColor(theme.keyText))
             pyExpCursorLeftBtn.background = roundedBg(theme.funcKeyBg, 5)
             pyExpCursorLeftBtn.setTextColor(Color.parseColor(theme.funcKeyText))
@@ -4910,12 +4946,14 @@ class PureInputMethodService : InputMethodService() {
     private fun initKeyboardGridOnce() {
         gridKeyButtons.clear()
         keyboardRowsContainer.removeAllViews()
+        keyboardRowsContainer.isMotionEventSplittingEnabled = true
 
         for (rowIdx in 0 until 3) {
             val rowKeys = letterRows[rowIdx]
             val rowLayout = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
+                isMotionEventSplittingEnabled = true
                 val horizontalPad = if (rowIdx == 1) dp(14) else 0
                 setPadding(horizontalPad, dp(2), horizontalPad, dp(2))
             }
@@ -4942,13 +4980,14 @@ class PureInputMethodService : InputMethodService() {
                         }
                     }
                     else -> {
-                        btn.setOnClickListener { handleGridCharPress(r, c) }
+                        attachReliableCharKeyTouch(btn, r, c)
                     }
                 }
 
                 rowBtnList.add(btn)
                 rowLayout.addView(btn)
             }
+            attachRowGapTouchRescue(rowLayout, rowIdx, rowBtnList)
             gridKeyButtons.add(rowBtnList)
             keyboardRowsContainer.addView(rowLayout)
         }
@@ -5011,6 +5050,128 @@ class PureInputMethodService : InputMethodService() {
         bottomRow.addView(periodBtn)
         bottomRow.addView(enterBtn)
         keyboardRowsContainer.addView(bottomRow)
+    }
+
+    /**
+     * 高容错字母键触摸响应：
+     * 解决原生 Button.setOnClickListener 在快速打字/拇指轻微滑动出按键边界时吞掉按键的问题，
+     * 并保持双手多指交替快打的独立事件分发。
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachReliableCharKeyTouch(btn: Button, row: Int, col: Int) {
+        val cancelSlop = dp(46).toFloat()
+        var downX = 0f
+        var downY = 0f
+        var armed = false
+        btn.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    view.isPressed = true
+                    downX = event.x
+                    downY = event.y
+                    armed = true
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (armed) {
+                        val dist = kotlin.math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
+                        if (dist > cancelSlop) {
+                            armed = false
+                            view.isPressed = false
+                        }
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val shouldFire = armed
+                    armed = false
+                    view.isPressed = false
+                    if (shouldFire) {
+                        handleGridCharPress(row, col)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    armed = false
+                    view.isPressed = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    /**
+     * 按键缝隙与两侧留白兜底吸附：
+     * 手指不小心点到两个字母间的 4dp 缝隙或中排 a/l 两侧 14dp 边距时，自动吸附到最近字母键，消除盲区。
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachRowGapTouchRescue(rowLayout: LinearLayout, rowIdx: Int, rowBtns: List<Button>) {
+        val cancelSlop = dp(46).toFloat()
+        var targetCol = -1
+        var downX = 0f
+        var downY = 0f
+        rowLayout.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val tx = event.x
+                    var bestCol = -1
+                    var bestDist = Float.MAX_VALUE
+                    for (c in rowBtns.indices) {
+                        // 第 3 行跳过 SHIFT 和 DEL，缝隙吸附仅触发字母键，避免误删或误切大小写
+                        if (rowIdx == 2 && (c == 0 || c == rowBtns.lastIndex)) continue
+                        val b = rowBtns[c]
+                        if (b.width <= 0) continue
+                        val center = (b.left + b.right) * 0.5f
+                        val d = kotlin.math.abs(tx - center)
+                        if (d < bestDist) {
+                            bestDist = d
+                            bestCol = c
+                        }
+                    }
+                    if (bestCol >= 0) {
+                        targetCol = bestCol
+                        downX = event.x
+                        downY = event.y
+                        rowBtns[bestCol].isPressed = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (targetCol in rowBtns.indices) {
+                        val dist = kotlin.math.hypot((event.x - downX).toDouble(), (event.y - downY).toDouble())
+                        if (dist > cancelSlop) {
+                            rowBtns[targetCol].isPressed = false
+                            targetCol = -1
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_UP -> {
+                    val firedCol = targetCol
+                    targetCol = -1
+                    if (firedCol in rowBtns.indices) {
+                        rowBtns[firedCol].isPressed = false
+                        handleGridCharPress(rowIdx, firedCol)
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (targetCol in rowBtns.indices) {
+                        rowBtns[targetCol].isPressed = false
+                    }
+                    targetCol = -1
+                    true
+                }
+                else -> false
+            }
+        }
     }
 
     private fun updateKeyboardVisuals() {
@@ -5716,6 +5877,7 @@ class PureInputMethodService : InputMethodService() {
             return
         }
         val formattedForHost = pinyinEngine.segmentSyllables(py).joinToString("'")
+        lastComposingSetMs = SystemClock.uptimeMillis()
         currentInputConnection?.setComposingText(formattedForHost.ifEmpty { py }, 1)
 
         val gen = pinyinQueryGen.incrementAndGet()
@@ -5762,7 +5924,13 @@ class PureInputMethodService : InputMethodService() {
         if (!voiceRecorder.isActive() && !isTranscribing) {
             transientStatusRow.visibility = View.GONE
             iconToolbar.visibility = View.GONE
-            candidateRowWrapper.visibility = View.VISIBLE
+            if (activePanel == BodyPanel.PINYIN_EXPANDED) {
+                candidateRowWrapper.visibility = View.GONE
+                pyExpTopBar.visibility = View.VISIBLE
+            } else {
+                pyExpTopBar.visibility = View.GONE
+                candidateRowWrapper.visibility = View.VISIBLE
+            }
         }
         candidateExpandBtn.visibility = View.VISIBLE
         candidateExpandBtn.text = if (activePanel == BodyPanel.PINYIN_EXPANDED) "∧" else "∨"
@@ -6026,14 +6194,15 @@ class PureInputMethodService : InputMethodService() {
         val ic = currentInputConnection ?: return
 
         if (isChineseMode && !isPasswordLocked && key.length == 1 && key[0] in 'a'..'z') {
-            if (composingPinyin.length < 32) {
-                val pos = composingCursorPos.coerceIn(0, composingPinyin.length)
-                composingPinyin.insert(pos, key)
-                composingCursorPos = pos + 1
-                expandedSelectedSyllable = null
-                expandedPageIndex = 0
-                updatePinyinCandidatesAsync()
+            if (composingPinyin.length >= 32) {
+                commitFirstOrRaw()
             }
+            val pos = composingCursorPos.coerceIn(0, composingPinyin.length)
+            composingPinyin.insert(pos, key)
+            composingCursorPos = pos + 1
+            expandedSelectedSyllable = null
+            expandedPageIndex = 0
+            updatePinyinCandidatesAsync()
             return
         }
 
@@ -6162,6 +6331,7 @@ class PureInputMethodService : InputMethodService() {
         iconToolbar.visibility = View.GONE
         candidateRowWrapper.visibility = View.GONE
         predictionRowWrapper.visibility = View.GONE
+        if (::pyExpTopBar.isInitialized) pyExpTopBar.visibility = View.GONE
         transientStatusRow.visibility = View.VISIBLE
     }
 
@@ -6180,7 +6350,13 @@ class PureInputMethodService : InputMethodService() {
             emojiSearchResultBar.visibility = View.GONE
             predictionRowWrapper.visibility = View.GONE
             iconToolbar.visibility = View.GONE
-            candidateRowWrapper.visibility = View.VISIBLE
+            if (activePanel == BodyPanel.PINYIN_EXPANDED && ::pyExpTopBar.isInitialized) {
+                candidateRowWrapper.visibility = View.GONE
+                pyExpTopBar.visibility = View.VISIBLE
+            } else {
+                if (::pyExpTopBar.isInitialized) pyExpTopBar.visibility = View.GONE
+                candidateRowWrapper.visibility = View.VISIBLE
+            }
         } else if (activePredictionWords.isNotEmpty()) {
             emojiSearchHeaderRow.visibility = View.GONE
             emojiSearchResultBar.visibility = View.GONE
