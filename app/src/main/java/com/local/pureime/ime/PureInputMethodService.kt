@@ -416,6 +416,8 @@ class PureInputMethodService : InputMethodService() {
     private var isSensitiveLocked = false
     @Volatile
     private var isPasswordLocked = false
+    @Volatile
+    private var isVoiceLocked = false
     private var sensitiveReason = ""
     private var isTranscribing = false
     private var voiceAutoStopOnSilence = false
@@ -765,6 +767,7 @@ class PureInputMethodService : InputMethodService() {
         val result = SensitiveDetector.evaluate(info, cachedBlacklist)
         isSensitiveLocked = result.isSensitive
         isPasswordLocked = result.isPassword
+        isVoiceLocked = result.isVoiceLocked
         sensitiveReason = result.reason
 
         resetComposing(commitRaw = false)
@@ -775,7 +778,7 @@ class PureInputMethodService : InputMethodService() {
             inputClass == InputType.TYPE_CLASS_PHONE ||
             inputClass == InputType.TYPE_CLASS_DATETIME
 
-        if (isSensitiveLocked) {
+        if (isVoiceLocked) {
             voiceRecorder.cancelAndWipe()
         }
 
@@ -1141,7 +1144,7 @@ class PureInputMethodService : InputMethodService() {
                 ToolbarCatalog.ID_TRADITIONAL -> styleIcon(btn, isTraditionalInput)
                 ToolbarCatalog.ID_MIC -> {
                     when {
-                        isSensitiveLocked -> styleIcon(btn, false, normalTint, 0.35f)
+                        isVoiceLocked -> styleIcon(btn, false, normalTint, 0.35f)
                         voiceRecorder.isActive() -> styleIcon(btn, true, recordingTint, 1f)
                         activePanel == BodyPanel.VOICE_PANEL -> styleIcon(btn, true, activeTint, 1f)
                         else -> styleIcon(btn, false, normalTint, 1f)
@@ -1149,7 +1152,7 @@ class PureInputMethodService : InputMethodService() {
                 }
                 ToolbarCatalog.ID_VOICE_PANEL -> {
                     when {
-                        isSensitiveLocked -> styleIcon(btn, false, normalTint, 0.35f)
+                        isVoiceLocked -> styleIcon(btn, false, normalTint, 0.35f)
                         activePanel == BodyPanel.VOICE_PANEL -> styleIcon(btn, true, activeTint, 1f)
                         else -> styleIcon(btn, false, normalTint, 1f)
                     }
@@ -3591,7 +3594,7 @@ class PureInputMethodService : InputMethodService() {
         }
 
         transVoiceBtn = makeNumpadCell("🎙 语音译", 12.5f, true, isVerticalWeighted = false, weight = 1f) {
-            if (isSensitiveLocked) {
+            if (isVoiceLocked) {
                 flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
                 return@makeNumpadCell
             }
@@ -5431,7 +5434,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun openVoicePanelAndListen(autoStart: Boolean) {
-        if (isSensitiveLocked) {
+        if (isVoiceLocked) {
             flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
             return
         }
@@ -5715,7 +5718,7 @@ class PureInputMethodService : InputMethodService() {
     // ==================== 18. 离线 SenseVoice 长句语音控制 ====================
 
     private fun handleQuickVoiceTap() {
-        if (isSensitiveLocked) {
+        if (isVoiceLocked) {
             flashStatus("安全熔断中：已禁用语音", currentTheme.statusDangerText)
             return
         }
@@ -5728,7 +5731,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun startVoiceCapture(openVoiceOverlay: Boolean) {
-        if (isSensitiveLocked || isTranscribing) return
+        if (isVoiceLocked || isTranscribing) return
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             flashStatus("请先在主界面授予本地录音权限", currentTheme.statusWarnText)
@@ -5890,7 +5893,7 @@ class PureInputMethodService : InputMethodService() {
                 updateToolbarIconTints()
                 if (recRes.isSuccess) {
                     val rawText = recRes.getOrNull().orEmpty()
-                    if (rawText.isNotEmpty() && !isSensitiveLocked) {
+                    if (rawText.isNotEmpty() && !isVoiceLocked) {
                         if (forTranslate && activePanel == BodyPanel.TRANSLATE) {
                             transSourceText = rawText
                             transSourceCharLen = 0

@@ -83,7 +83,7 @@ class MainActivity : Activity() {
         scrollRoot.addView(root)
 
         titleView = TextView(this).apply {
-            text = "听写输入法 · 离线全功能版 v1.0.28"
+            text = "秒写输入法 · 离线全功能版 v1.0.29"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor(currentTheme.keyText))
@@ -310,7 +310,7 @@ class MainActivity : Activity() {
 
         root.addView(sectionTitle("个人自定义词库（每行 词条 或 词条=拼音，自动支持全拼/简拼/混拼）"))
         customDictInput = makeThemedEditText().apply {
-            hint = "例如：\n听写输入法\n高启强=gao qi qiang"
+            hint = "例如：\n秒写输入法\n高启强=gao qi qiang"
             setText(CryptoStore.loadCustomDictRaw(this@MainActivity))
             textSize = 13f
             minLines = 3
@@ -661,7 +661,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.27 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.28 一致，直接覆盖升级免卸载")
         }
     }
 

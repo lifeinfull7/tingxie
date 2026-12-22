@@ -39,7 +39,7 @@ object ToolbarCatalog {
         ToolbarTool(ID_PRIVATE, "私密直输", "常用敏感短语直写上屏", R.drawable.ic_tb_private),
         ToolbarTool(ID_TRADITIONAL, "繁体输入", "一键切换繁体中文直出", R.drawable.ic_tb_traditional),
         ToolbarTool(ID_SHRED, "粉碎系统板", "一键覆写清空系统剪贴板", R.drawable.ic_tb_shred),
-        ToolbarTool(ID_SETTINGS, "更多设置", "打开听写输入法主界面", R.drawable.ic_tb_settings)
+        ToolbarTool(ID_SETTINGS, "更多设置", "打开秒写输入法主界面", R.drawable.ic_tb_settings)
     )
 
     val DEFAULT_IDS: List<String> = listOf(

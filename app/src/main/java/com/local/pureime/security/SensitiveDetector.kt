@@ -21,11 +21,12 @@ object SensitiveDetector {
     data class DetectionResult(
         val isSensitive: Boolean,
         val isPassword: Boolean,
+        val isVoiceLocked: Boolean,
         val reason: String
     )
 
     fun evaluate(info: EditorInfo?, blacklist: Set<String>): DetectionResult {
-        if (info == null) return DetectionResult(false, false, "")
+        if (info == null) return DetectionResult(false, false, false, "")
 
         val typeClass = info.inputType and InputType.TYPE_MASK_CLASS
         val variation = info.inputType and InputType.TYPE_MASK_VARIATION
@@ -40,19 +41,22 @@ object SensitiveDetector {
             else -> false
         }
         if (isPassword) {
-            return DetectionResult(isSensitive = true, isPassword = true, reason = "密码框")
+            return DetectionResult(isSensitive = true, isPassword = true, isVoiceLocked = true, reason = "密码框")
         }
 
-        val isIncognito = (info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
-        if (isIncognito) {
-            return DetectionResult(isSensitive = true, isPassword = false, reason = "无痕模式")
-        }
-
+        // 先检查显式敏感黑名单（银行/支付等）：禁用学习且禁用语音
         val pkg = info.packageName.orEmpty()
         if (pkg.isNotEmpty() && pkg in blacklist) {
-            return DetectionResult(isSensitive = true, isPassword = false, reason = "敏感应用")
+            return DetectionResult(isSensitive = true, isPassword = false, isVoiceLocked = true, reason = "敏感应用")
         }
 
-        return DetectionResult(false, false, "")
+        // ChatGPT、Telegram、Firefox、Chrome 等海外/非国产软件普遍声明 IME_FLAG_NO_PERSONALIZED_LEARNING：
+        // 仅不记录个人词频学习，但因为本输入法语音 100% 纯离线零联网且纯内存处理，绝不触发语音熔断！
+        val isIncognito = (info.imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+        if (isIncognito) {
+            return DetectionResult(isSensitive = true, isPassword = false, isVoiceLocked = false, reason = "无痕模式")
+        }
+
+        return DetectionResult(false, false, false, "")
     }
 }
