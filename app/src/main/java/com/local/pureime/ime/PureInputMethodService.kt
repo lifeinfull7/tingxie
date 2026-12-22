@@ -108,13 +108,14 @@ class PureInputMethodService : InputMethodService() {
 
     companion object {
         private const val CANDIDATE_POOL_SIZE = 60
+        private const val PREDICTION_POOL_SIZE = 48
         private const val EXPANDED_COLS = 4
-        private const val EXPANDED_ROWS = 4
-        private const val EXPANDED_PAGE_SIZE = EXPANDED_COLS * EXPANDED_ROWS // 16/页
+        private const val EXPANDED_ROWS = 5
         private const val EXPANDED_QUERY_LIMIT = 240
         private const val DOUBLE_TAP_MS = 450L
         private const val STANDARD_BODY_HEIGHT_DP = 212
         private const val COMPACT_LIST_BODY_HEIGHT_DP = 224
+        private const val EXPANDED_BODY_HEIGHT_DP = 256
     }
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -167,12 +168,20 @@ class PureInputMethodService : InputMethodService() {
     private val dynamicToolbarBtns = LinkedHashMap<String, ImageButton>()
     private lateinit var tbHideBtn: ImageButton
 
+    // 打字时的拼音候选栏（放在 topBarFrame 内，与工具栏列在同一行）
     private lateinit var candidateRowWrapper: LinearLayout
     private lateinit var candidateScroll: HorizontalScrollView
     private lateinit var candidateContainer: LinearLayout
     private lateinit var candidateExpandBtn: Button
-    private lateinit var candDismissBtn: Button
     private val candidatePool = ArrayList<TextView>(CANDIDATE_POOL_SIZE)
+
+    // 打完字后的下文联想栏（放在 topCandidateSlot 内，位于工具栏上方不遮挡图标）
+    private lateinit var predictionRowWrapper: LinearLayout
+    private lateinit var predictionScroll: HorizontalScrollView
+    private lateinit var predictionContainer: LinearLayout
+    private lateinit var candDismissBtn: Button
+    private val predictionPool = ArrayList<TextView>(PREDICTION_POOL_SIZE)
+
     private var activePinyinCandidates: List<PinyinCandidate> = emptyList()
     private var activePredictionWords: List<String> = emptyList()
     private var activeEmojiSearchResults: List<EmojiEntry> = emptyList()
@@ -201,7 +210,7 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var bodyStack: FrameLayout
     private lateinit var keyboardRowsContainer: LinearLayout
 
-    // 分栏式拼音候选词面板（顶部文字与拼音+光标定位 | 左侧拼音拆分提示 | 中间4x4分栏汉字 | 右侧5个独立快捷按钮）
+    // 百度风格全高分栏拼音候选面板（顶部拼音条 + 256dp全高三栏：左拆分提示 | 中5行自适应分栏 | 右5独立编辑键）
     private lateinit var pinyinExpandedOverlay: LinearLayout
     private lateinit var pyExpTopBar: LinearLayout
     private lateinit var pyExpComposingView: TextView
@@ -209,8 +218,8 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var pyExpCursorRightBtn: Button
     private lateinit var pyExpLeftHintScroll: ScrollView
     private lateinit var pyExpLeftHintContainer: LinearLayout
+    private lateinit var pyExpGridCard: LinearLayout
     private lateinit var pyExpGridContainer: LinearLayout
-    private val pyExpGridCells = ArrayList<TextView>(EXPANDED_PAGE_SIZE)
     private lateinit var pyExpReturnBtn: Button
     private lateinit var pyExpDelBtn: Button
     private lateinit var pyExpPrevPageBtn: Button
@@ -218,6 +227,7 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var pyExpResetBtn: Button
 
     private var expandedCandidates: List<PinyinCandidate> = emptyList()
+    private var expandedPageStarts: List<Int> = listOf(0)
     private var expandedPageIndex: Int = 0
     private var expandedSelectedSyllable: String? = null
     private var expandedSyllableHints: List<String> = emptyList()
@@ -534,8 +544,9 @@ class PureInputMethodService : InputMethodService() {
         super.onComputeInsets(outInsets)
         if (!::keyboardShell.isInitialized || !::topCandidateSlot.isInitialized) return
         if (keyboardShell.height <= 0) return
-        val hasTopStrip = (::candidateRowWrapper.isInitialized && candidateRowWrapper.visibility == View.VISIBLE) ||
-            (::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE)
+        val hasTopStrip = (::predictionRowWrapper.isInitialized && predictionRowWrapper.visibility == View.VISIBLE) ||
+            (::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE) ||
+            (::pyExpTopBar.isInitialized && pyExpTopBar.visibility == View.VISIBLE)
         val anchorView: View = if (hasTopStrip) topCandidateSlot else keyboardShell
         anchorView.getLocationInWindow(tmpInsetsLoc)
         val topInWindow = tmpInsetsLoc[1]
@@ -581,12 +592,13 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 透明顶槽（36dp 常驻占高零闪烁；空闲全透明且触摸穿透，绝不出现工具栏上方空白灰带）
+        // 1. 透明顶槽（36dp 常驻占高零闪烁：放打完字联想条 / 表情搜索框 / 展开面板顶部拼音条）
         buildIconToolbar()
         buildCandidateAndStatusBar()
         buildEmojiSearchResultBar()
-        topCandidateSlot.addView(candidateRowWrapper)
+        topCandidateSlot.addView(predictionRowWrapper)
         topCandidateSlot.addView(emojiSearchHeaderRow)
+        topBarFrame.addView(candidateRowWrapper)
         topBarFrame.addView(emojiSearchResultBar)
         rootContainer.addView(topCandidateSlot)
 
@@ -612,6 +624,7 @@ class PureInputMethodService : InputMethodService() {
         bodyStack.addView(keyboardRowsContainer)
 
         buildPinyinExpandedOverlay()
+        topCandidateSlot.addView(pyExpTopBar)
         bodyStack.addView(pinyinExpandedOverlay)
 
         buildNumpadOverlay()
@@ -1371,8 +1384,46 @@ class PureInputMethodService : InputMethodService() {
     // ==================== 4. 需求3：分栏式拼音候选词面板 ====================
 
     private fun buildPinyinExpandedOverlay() {
+        // 顶部拼音条（置于 topCandidateSlot 内，参考百度展开态顶部 zhu'g 条，不挤占下方大候选框架空间）
+        pyExpTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+            setPadding(dp(10), dp(2), dp(6), dp(2))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        pyExpComposingView = TextView(this).apply {
+            text = "▎"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
+            includeFontPadding = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
+            gravity = Gravity.CENTER_VERTICAL
+            setTextColor(Color.parseColor(currentTheme.keyText))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+        attachComposingCursorTap(pyExpComposingView)
+
+        pyExpCursorLeftBtn = makeCompactPill("◀", currentTheme.funcKeyBg, currentTheme.funcKeyText, 24) {
+            moveComposingCursor(-1)
+        }
+        pyExpCursorRightBtn = makeCompactPill("▶", currentTheme.funcKeyBg, currentTheme.funcKeyText, 24) {
+            moveComposingCursor(1)
+        }
+
+        pyExpTopBar.addView(pyExpComposingView)
+        pyExpTopBar.addView(pyExpCursorLeftBtn)
+        pyExpTopBar.addView(pyExpCursorRightBtn)
+
+        // 全高百度风格展开候选主框（占满原工具栏 + 键盘全部 256dp 高度）
         pinyinExpandedOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+            orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor(currentTheme.rootBg))
             setPadding(dp(2), dp(2), dp(2), dp(2))
             visibility = View.GONE
@@ -1383,144 +1434,73 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 顶部：正在输入的文字和拼音 + 光标定位与微调（支持点击定位与 ◀ / ▶ 微调）
-        pyExpTopBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(currentTheme.candidateBarBg, 6)
-            setPadding(dp(6), dp(2), dp(4), dp(2))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(32)
-            ).apply { bottomMargin = dp(3) }
-        }
-
-        pyExpComposingView = TextView(this).apply {
-            text = "▎"
-            textSize = 14f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.START
-            gravity = Gravity.CENTER_VERTICAL
-            setTextColor(Color.parseColor(currentTheme.keyText))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-        }
-        attachComposingCursorTap(pyExpComposingView)
-
-        pyExpCursorLeftBtn = makeMiniPill("◀", currentTheme.funcKeyBg) {
-            moveComposingCursor(-1)
-        }
-        pyExpCursorRightBtn = makeMiniPill("▶", currentTheme.funcKeyBg) {
-            moveComposingCursor(1)
-        }
-
-        pyExpTopBar.addView(pyExpComposingView)
-        pyExpTopBar.addView(pyExpCursorLeftBtn)
-        pyExpTopBar.addView(pyExpCursorRightBtn)
-        pinyinExpandedOverlay.addView(pyExpTopBar)
-
-        // 下方三栏主体：左侧拼音拆分提示 | 中间 4x4 分栏候选字 | 右侧 5 个独立编辑按钮
-        val splitBody = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-
-        // 左侧栏：拼音拆分提示（例如 shi、shu、zhu、su）
+        // 左侧栏：窄而清晰的拼音拆分提示（如 zhu、zh、z、shi、shu）
         pyExpLeftHintContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(1), dp(1), dp(1), dp(1))
+            setPadding(dp(1), dp(2), dp(1), dp(2))
         }
         pyExpLeftHintScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
-            background = roundedBg(currentTheme.candidateBarBg, 6)
+            background = roundedBg(currentTheme.candidateBarBg, 8)
             layoutParams = LinearLayout.LayoutParams(
-                dp(54),
+                dp(48),
                 ViewGroup.LayoutParams.MATCH_PARENT
-            ).apply { marginEnd = dp(3) }
+            ).apply { marginEnd = dp(4) }
             addView(pyExpLeftHintContainer)
         }
-        splitBody.addView(pyExpLeftHintScroll)
+        pinyinExpandedOverlay.addView(pyExpLeftHintScroll)
 
-        // 中间栏：4 列 × 4 行分栏候选汉字网格（每页 16 词，支持翻页浏览全部）
-        pyExpGridContainer = LinearLayout(this).apply {
+        // 中间栏：百度风格一体大白板容器，5行宽敞排版，长词自动跨列绝不出现省略号“...”
+        pyExpGridCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            background = roundedBg(currentTheme.keyNormalBg, 8)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 1f
-            ).apply { marginEnd = dp(3) }
+            ).apply { marginEnd = dp(4) }
         }
-        pyExpGridCells.clear()
-        for (r in 0 until EXPANDED_ROWS) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                )
-            }
-            for (c in 0 until EXPANDED_COLS) {
-                val cellIndex = r * EXPANDED_COLS + c
-                val cell = TextView(this).apply {
-                    text = ""
-                    textSize = 15f
-                    gravity = Gravity.CENTER
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setTextColor(Color.parseColor(currentTheme.keyText))
-                    background = keyBg(currentTheme.keyNormalBg, currentTheme.keyPressedBg, 6)
-                    setPadding(dp(2), dp(2), dp(2), dp(2))
-                    layoutParams = LinearLayout.LayoutParams(
-                        0,
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        1f
-                    ).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) }
-                    setOnClickListener {
-                        onExpandedCandidateCellClick(cellIndex)
-                    }
-                }
-                pyExpGridCells.add(cell)
-                row.addView(cell)
-            }
-            pyExpGridContainer.addView(row)
+        pyExpGridContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
-        splitBody.addView(pyExpGridContainer)
+        pyExpGridCard.addView(pyExpGridContainer)
+        pinyinExpandedOverlay.addView(pyExpGridCard)
 
-        // 右侧栏：5 个独立快捷编辑按钮（返回 / 删除 / 上翻页 / 下翻页 / 重输）
+        // 右侧栏：5 个高大舒展的独立快捷编辑按钮（返回 / 删除 / 上翻页 / 下翻页 / 重输）
         val rightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(
-                dp(56),
+                dp(52),
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
 
-        pyExpReturnBtn = makeNumpadCell("返回", 13.5f, true, isVerticalWeighted = true, weight = 1f) {
+        pyExpReturnBtn = makeExpandedRightBtn("返回", 13.5f) {
             expandedSelectedSyllable = null
             showBodyPanel(BodyPanel.QWERTY)
         }
-        pyExpDelBtn = makeNumpadCell("⌫", 16f, true, isVerticalWeighted = true, weight = 1f, onClick = null)
+        pyExpDelBtn = makeExpandedRightBtn("⌫", 16f, onClick = null)
         attachRepeatDeleteTouch(pyExpDelBtn)
 
-        pyExpPrevPageBtn = makeNumpadCell("∧", 17f, true, isVerticalWeighted = true, weight = 1f) {
+        pyExpPrevPageBtn = makeExpandedRightBtn("∧", 16.5f) {
             if (expandedPageIndex > 0) {
                 expandedPageIndex--
                 renderExpandedGridPage()
             }
         }
-        pyExpNextPageBtn = makeNumpadCell("∨", 17f, true, isVerticalWeighted = true, weight = 1f) {
-            val totalPages = maxOf(1, (expandedCandidates.size + EXPANDED_PAGE_SIZE - 1) / EXPANDED_PAGE_SIZE)
-            if (expandedPageIndex + 1 < totalPages) {
+        pyExpNextPageBtn = makeExpandedRightBtn("∨", 16.5f) {
+            if (expandedPageIndex + 1 < expandedPageStarts.size) {
                 expandedPageIndex++
                 renderExpandedGridPage()
             }
         }
-        pyExpResetBtn = makeNumpadCell("重输", 13.5f, true, isVerticalWeighted = true, weight = 1f) {
+        pyExpResetBtn = makeExpandedRightBtn("重输", 13.5f) {
             clearComposingAndReset()
         }
 
@@ -1529,9 +1509,34 @@ class PureInputMethodService : InputMethodService() {
         rightCol.addView(pyExpPrevPageBtn)
         rightCol.addView(pyExpNextPageBtn)
         rightCol.addView(pyExpResetBtn)
-        splitBody.addView(rightCol)
+        pinyinExpandedOverlay.addView(rightCol)
+    }
 
-        pinyinExpandedOverlay.addView(splitBody)
+    private fun makeExpandedRightBtn(label: String, textDp: Float, onClick: (() -> Unit)? = null): Button {
+        val t = currentTheme
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, textDp)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(t.funcKeyText))
+            background = keyBg(t.funcKeyBg, t.funcKeyPressedBg, 7)
+            minWidth = 0
+            minimumWidth = 0
+            minHeight = 0
+            minimumHeight = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ).apply { setMargins(0, dp(2), 0, dp(2)) }
+            if (onClick != null) {
+                setOnClickListener { onClick() }
+            }
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -1619,16 +1624,53 @@ class PureInputMethodService : InputMethodService() {
         pinyinExecutor.execute {
             val hints = pinyinEngine.generateSyllableHints(rawPy, 10)
             val list = pinyinEngine.query(queryInput, EXPANDED_QUERY_LIMIT)
+            val pageStarts = computeExpandedPageStarts(list)
             uiHandler.post {
                 if (composingPinyin.toString() != rawPy) return@post
                 expandedSyllableHints = hints
                 expandedCandidates = list
-                val totalPages = maxOf(1, (list.size + EXPANDED_PAGE_SIZE - 1) / EXPANDED_PAGE_SIZE)
-                if (expandedPageIndex >= totalPages) expandedPageIndex = 0
+                expandedPageStarts = pageStarts
+                if (expandedPageIndex >= pageStarts.size) expandedPageIndex = 0
                 renderExpandedLeftHints()
                 renderExpandedGridPage()
             }
         }
+    }
+
+    /**
+     * 按词长自适应分配每格占用的列宽单元（4 列/行 × 5 行/页）：
+     * - 1~3 字词占 1 格（每行 4 词，宽敞清晰无省略号）
+     * - 4~6 字词占 2 格（每行 2 词，完整展示四字/六字词绝不截断）
+     * - 7 字及以上长短语占 4 格（整行展示）
+     */
+    private fun expandedSpanForWord(word: String): Int {
+        return when {
+            word.length <= 3 -> 1
+            word.length <= 6 -> 2
+            else -> EXPANDED_COLS
+        }
+    }
+
+    private fun computeExpandedPageStarts(list: List<PinyinCandidate>): List<Int> {
+        if (list.isEmpty()) return listOf(0)
+        val starts = ArrayList<Int>()
+        var idx = 0
+        while (idx < list.size) {
+            starts.add(idx)
+            var rowCount = 0
+            while (rowCount < EXPANDED_ROWS && idx < list.size) {
+                var usedCols = 0
+                while (idx < list.size) {
+                    val span = expandedSpanForWord(list[idx].text)
+                    if (usedCols > 0 && usedCols + span > EXPANDED_COLS) break
+                    usedCols += span
+                    idx++
+                    if (usedCols >= EXPANDED_COLS) break
+                }
+                rowCount++
+            }
+        }
+        return starts
     }
 
     private fun renderExpandedLeftHints() {
@@ -1639,7 +1681,8 @@ class PureInputMethodService : InputMethodService() {
             val selected = syl == expandedSelectedSyllable
             val tv = TextView(this).apply {
                 text = syl
-                textSize = 13f
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+                includeFontPadding = false
                 typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 gravity = Gravity.CENTER
                 setTextColor(Color.parseColor(if (selected) t.accentText else t.funcKeyText))
@@ -1648,10 +1691,10 @@ class PureInputMethodService : InputMethodService() {
                     t.keyPressedBg,
                     6
                 )
-                setPadding(dp(2), dp(6), dp(2), dp(6))
+                setPadding(dp(2), dp(4), dp(2), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(34)
+                    dp(46)
                 ).apply { setMargins(dp(1), dp(1), dp(1), dp(1)) }
                 setOnClickListener {
                     expandedSelectedSyllable = if (expandedSelectedSyllable == syl) null else syl
@@ -1664,35 +1707,73 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun renderExpandedGridPage() {
-        if (pyExpGridCells.isEmpty()) return
+        if (!::pyExpGridContainer.isInitialized) return
         val t = currentTheme
         val total = expandedCandidates.size
-        val totalPages = maxOf(1, (total + EXPANDED_PAGE_SIZE - 1) / EXPANDED_PAGE_SIZE)
+        val totalPages = maxOf(1, expandedPageStarts.size)
         val safePage = expandedPageIndex.coerceIn(0, totalPages - 1)
         expandedPageIndex = safePage
-        val startIdx = safePage * EXPANDED_PAGE_SIZE
 
-        for (i in 0 until EXPANDED_PAGE_SIZE) {
-            val cell = pyExpGridCells[i]
-            val dataIdx = startIdx + i
-            if (dataIdx < total) {
-                val word = maybeConvertOutputText(expandedCandidates[dataIdx].text)
-                cell.text = word
-                cell.textSize = when {
-                    word.length >= 5 -> 12f
-                    word.length == 4 -> 13.5f
-                    else -> 15.5f
-                }
-                cell.setTextColor(Color.parseColor(t.keyText))
-                cell.background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
-                cell.isEnabled = true
-                cell.alpha = 1.0f
-            } else {
-                cell.text = ""
-                cell.background = roundedBg(t.rootBg, 6)
-                cell.isEnabled = false
-                cell.alpha = 0.25f
+        pyExpGridContainer.removeAllViews()
+        var idx = if (safePage < expandedPageStarts.size) expandedPageStarts[safePage] else 0
+        val dividerColor = Color.parseColor(if (t.isLight) "#E2E8F0" else "#2A3140")
+
+        for (r in 0 until EXPANDED_ROWS) {
+            if (r > 0) {
+                pyExpGridContainer.addView(View(this).apply {
+                    setBackgroundColor(dividerColor)
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
+                        setMargins(dp(6), 0, dp(6), 0)
+                    }
+                })
             }
+            val rowLayout = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            }
+            var usedCols = 0
+            while (idx < total && usedCols < EXPANDED_COLS) {
+                val candIdx = idx
+                val word = maybeConvertOutputText(expandedCandidates[candIdx].text)
+                val span = expandedSpanForWord(word)
+                if (usedCols > 0 && usedCols + span > EXPANDED_COLS) break
+
+                val cell = TextView(this).apply {
+                    text = word
+                    val sizeDp = when {
+                        word.length <= 2 -> 16f
+                        word.length == 3 -> 14.5f
+                        word.length <= 5 -> 14f
+                        else -> 13f
+                    }
+                    setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp)
+                    includeFontPadding = false
+                    gravity = Gravity.CENTER
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    setTextColor(Color.parseColor(t.keyText))
+                    background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
+                    setPadding(dp(3), 0, dp(3), 0)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, span.toFloat())
+                    setOnClickListener {
+                        onExpandedCandidateCellClick(candIdx)
+                    }
+                }
+                rowLayout.addView(cell)
+                usedCols += span
+                idx++
+            }
+            if (usedCols < EXPANDED_COLS) {
+                rowLayout.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        (EXPANDED_COLS - usedCols).toFloat()
+                    )
+                })
+            }
+            pyExpGridContainer.addView(rowLayout)
         }
 
         val canPrev = safePage > 0
@@ -1703,8 +1784,7 @@ class PureInputMethodService : InputMethodService() {
         pyExpNextPageBtn.alpha = if (canNext) 1.0f else 0.35f
     }
 
-    private fun onExpandedCandidateCellClick(cellIndex: Int) {
-        val dataIdx = expandedPageIndex * EXPANDED_PAGE_SIZE + cellIndex
+    private fun onExpandedCandidateCellClick(dataIdx: Int) {
         if (dataIdx !in expandedCandidates.indices) return
         val cand = expandedCandidates[dataIdx]
 
@@ -1760,12 +1840,12 @@ class PureInputMethodService : InputMethodService() {
         // 层 1：工具栏（默认显示）
         topBarFrame.addView(iconToolbar)
 
-        // 独立候选词横条（常驻 topCandidateSlot 内，位于工具栏正上方，显隐零高度变化绝不闪烁）
+        // 层 2A：打字时的拼音候选栏（放在 topBarFrame 内，与工具栏列在同一行，零多余双层条）
         candidateRowWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
-            setPadding(dp(4), 0, dp(4), 0)
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setPadding(dp(2), 0, dp(2), 0)
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1776,7 +1856,7 @@ class PureInputMethodService : InputMethodService() {
         candidateContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            setPadding(dp(2), dp(2), dp(2), dp(2))
         }
         initCandidatePool()
 
@@ -1788,7 +1868,7 @@ class PureInputMethodService : InputMethodService() {
 
         candidateExpandBtn = Button(this).apply {
             text = "∨"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15f)
             includeFontPadding = false
             stateListAnimator = null
             elevation = 0f
@@ -1799,8 +1879,8 @@ class PureInputMethodService : InputMethodService() {
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(28)).apply {
-                setMargins(dp(2), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(30)).apply {
+                setMargins(dp(3), 0, dp(2), 0)
             }
             setOnClickListener {
                 if (activePanel == BodyPanel.PINYIN_EXPANDED) {
@@ -1809,6 +1889,35 @@ class PureInputMethodService : InputMethodService() {
                     openPinyinExpandedPanel()
                 }
             }
+        }
+
+        candidateRowWrapper.addView(candidateScroll)
+        candidateRowWrapper.addView(candidateExpandBtn)
+
+        // 层 2B：打完字后的上下文联想栏（放在 topCandidateSlot 内，位于工具栏正上方不遮挡工具图标）
+        predictionRowWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
+            setPadding(dp(4), 0, dp(4), 0)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        predictionContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        initPredictionPool()
+
+        predictionScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            addView(predictionContainer)
         }
 
         candDismissBtn = Button(this).apply {
@@ -1832,9 +1941,8 @@ class PureInputMethodService : InputMethodService() {
             }
         }
 
-        candidateRowWrapper.addView(candidateScroll)
-        candidateRowWrapper.addView(candidateExpandBtn)
-        candidateRowWrapper.addView(candDismissBtn)
+        predictionRowWrapper.addView(predictionScroll)
+        predictionRowWrapper.addView(candDismissBtn)
 
         // 层 3：瞬时状态/录音进度浮层（平时隐藏，仅录音或操作反馈时短时浮现）
         transientStatusRow = LinearLayout(this).apply {
@@ -2025,6 +2133,60 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
+    private fun initPredictionPool() {
+        predictionContainer.removeAllViews()
+        predictionPool.clear()
+
+        for (i in 0 until PREDICTION_POOL_SIZE) {
+            val idx = i
+            val chip = TextView(this).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor(currentTheme.candidateNormalText))
+                background = keyBg(currentTheme.candidateNormalBg, currentTheme.candidatePressedBg, 8)
+                setPadding(dp(11), dp(3), dp(11), dp(3))
+                minHeight = dp(28)
+                visibility = View.GONE
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(28)
+                ).apply { setMargins(dp(3), 0, dp(3), 0) }
+                setOnClickListener {
+                    onPredictionChipClicked(idx)
+                }
+            }
+            predictionPool.add(chip)
+            predictionContainer.addView(chip)
+        }
+    }
+
+    private fun onPredictionChipClicked(index: Int) {
+        if (index !in activePredictionWords.indices) return
+        val rawWord = activePredictionWords[index]
+        val outWord = maybeConvertOutputText(rawWord)
+        val ic = currentInputConnection ?: return
+        val prev = lastCommittedWord
+        commitSmartPrediction(ic, outWord)
+        if (!isSensitiveLocked) {
+            val cleanLearn = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.')
+            if (cleanLearn.isNotEmpty()) {
+                pinyinExecutor.execute {
+                    CryptoStore.recordUserWord(applicationContext, cleanLearn)
+                    pinyinEngine.reloadUserFreq()
+                }
+            }
+            if (!prev.isNullOrEmpty() && rawWord != prev) {
+                predictExecutor.execute {
+                    CryptoStore.recordUserBigram(applicationContext, prev, rawWord)
+                    predictEngine.reloadUserData()
+                }
+            }
+        }
+        lastCommittedWord = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.').ifEmpty { rawWord }
+        refreshPredictionsAsync(lastCommittedWord)
+    }
+
     private fun onCandidateChipClicked(index: Int) {
         if (isEmojiSearchMode) {
             if (index == 0) {
@@ -2118,8 +2280,20 @@ class PureInputMethodService : InputMethodService() {
         activePanel = panel
         if (!::keyboardRowsContainer.isInitialized) return
 
-        // 严格锁死主体区高度：定制工具栏与剪贴板仅略高出主键盘一点(224dp)，其余面板锁死212dp，绝不占满全屏
+        // 展开候选框架占满原工具栏+键盘全高(256dp)，定制工具栏与剪贴板为紧凑224dp，其余锁死212dp
+        val isExpandedPinyin = panel == BodyPanel.PINYIN_EXPANDED
+        if (::topBarFrame.isInitialized) {
+            topBarFrame.visibility = if (isExpandedPinyin) View.GONE else View.VISIBLE
+        }
+        if (::pyExpTopBar.isInitialized) {
+            pyExpTopBar.visibility = if (isExpandedPinyin) View.VISIBLE else View.GONE
+        }
+        if (isExpandedPinyin && ::predictionRowWrapper.isInitialized) {
+            predictionRowWrapper.visibility = View.GONE
+        }
+
         val targetBodyHeight = when (panel) {
+            BodyPanel.PINYIN_EXPANDED -> dp(EXPANDED_BODY_HEIGHT_DP)
             BodyPanel.TOOLBAR_CUSTOMIZE, BodyPanel.CLIPBOARD -> dp(COMPACT_LIST_BODY_HEIGHT_DP)
             else -> dp(STANDARD_BODY_HEIGHT_DP)
         }
@@ -3023,6 +3197,8 @@ class PureInputMethodService : InputMethodService() {
         iconToolbar.visibility = View.GONE
         transientStatusRow.visibility = View.GONE
         candidateRowWrapper.visibility = View.GONE
+        predictionRowWrapper.visibility = View.GONE
+        if (::pyExpTopBar.isInitialized) pyExpTopBar.visibility = View.GONE
         emojiSearchHeaderRow.visibility = View.VISIBLE
         emojiSearchResultBar.visibility = View.VISIBLE
         emojiSearchResultBar.scrollTo(0, 0)
@@ -4194,15 +4370,22 @@ class PureInputMethodService : InputMethodService() {
         topCandidateSlot.setBackgroundColor(Color.TRANSPARENT)
         keyboardShell.setBackgroundColor(Color.parseColor(theme.rootBg))
         topBarFrame.setBackgroundColor(Color.parseColor(theme.rootBg))
-        candidateRowWrapper.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+        candidateRowWrapper.setBackgroundColor(Color.parseColor(theme.rootBg))
+        predictionRowWrapper.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
         transientStatusRow.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
 
         for (i in 0 until CANDIDATE_POOL_SIZE) {
             val chip = candidatePool[i]
             chip.tag = null
             if (chip.visibility == View.VISIBLE) {
-                val hi = (isEmojiSearchMode && i == 0) || (!isEmojiSearchMode && showingPinyinMode && i == 0)
-                styleCandidateChip(chip, highlight = hi)
+                styleCandidateChip(chip, highlight = (i == 0))
+            }
+        }
+        for (i in 0 until PREDICTION_POOL_SIZE) {
+            val chip = predictionPool[i]
+            chip.tag = null
+            if (chip.visibility == View.VISIBLE) {
+                styleCandidateChip(chip, highlight = false)
             }
         }
         if (::candidateExpandBtn.isInitialized) {
@@ -4216,13 +4399,14 @@ class PureInputMethodService : InputMethodService() {
 
         if (::pinyinExpandedOverlay.isInitialized) {
             pinyinExpandedOverlay.setBackgroundColor(Color.parseColor(theme.rootBg))
-            pyExpTopBar.background = roundedBg(theme.candidateBarBg, 6)
+            pyExpTopBar.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
             pyExpComposingView.setTextColor(Color.parseColor(theme.keyText))
-            pyExpCursorLeftBtn.background = roundedBg(theme.funcKeyBg, 6)
+            pyExpCursorLeftBtn.background = roundedBg(theme.funcKeyBg, 5)
             pyExpCursorLeftBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            pyExpCursorRightBtn.background = roundedBg(theme.funcKeyBg, 6)
+            pyExpCursorRightBtn.background = roundedBg(theme.funcKeyBg, 5)
             pyExpCursorRightBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            pyExpLeftHintScroll.background = roundedBg(theme.candidateBarBg, 6)
+            pyExpLeftHintScroll.background = roundedBg(theme.candidateBarBg, 8)
+            pyExpGridCard.background = roundedBg(theme.keyNormalBg, 8)
 
             for (btn in listOf(pyExpReturnBtn, pyExpPrevPageBtn, pyExpNextPageBtn, pyExpResetBtn)) {
                 btn.setTextColor(Color.parseColor(theme.funcKeyText))
@@ -5333,12 +5517,14 @@ class PureInputMethodService : InputMethodService() {
 
     private fun renderPinyinCandidatesInPlace(list: List<PinyinCandidate>) {
         showingPinyinMode = true
+        // 打字时候选栏与工具栏列在一起（共用 topBarFrame 同一行），不占用上方独立行
+        predictionRowWrapper.visibility = View.GONE
+        candDismissBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
             transientStatusRow.visibility = View.GONE
-            iconToolbar.visibility = View.VISIBLE
+            iconToolbar.visibility = View.GONE
+            candidateRowWrapper.visibility = View.VISIBLE
         }
-        candidateRowWrapper.visibility = View.VISIBLE
-        candDismissBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.VISIBLE
         candidateExpandBtn.text = if (activePanel == BodyPanel.PINYIN_EXPANDED) "∧" else "∨"
         candidateScroll.scrollTo(0, 0)
@@ -5473,21 +5659,21 @@ class PureInputMethodService : InputMethodService() {
     private fun renderPredictionsInPlace(preds: List<String>) {
         showingPinyinMode = false
         activePredictionWords = preds
+        candidateRowWrapper.visibility = View.GONE
+        candidateExpandBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
             transientStatusRow.visibility = View.GONE
             iconToolbar.visibility = View.VISIBLE
         }
-        candidateRowWrapper.visibility = View.VISIBLE
-        candidateExpandBtn.visibility = View.GONE
+        predictionRowWrapper.visibility = View.VISIBLE
         candDismissBtn.visibility = View.VISIBLE
-        candidateScroll.scrollTo(0, 0)
+        predictionScroll.scrollTo(0, 0)
 
-        val count = minOf(preds.size, CANDIDATE_POOL_SIZE)
-        for (i in 0 until CANDIDATE_POOL_SIZE) {
-            val chip = candidatePool[i]
+        val count = minOf(preds.size, PREDICTION_POOL_SIZE)
+        for (i in 0 until PREDICTION_POOL_SIZE) {
+            val chip = predictionPool[i]
             if (i < count) {
                 chip.text = maybeConvertOutputText(preds[i])
-                chip.textSize = 14f
                 styleCandidateChip(chip, highlight = false)
                 if (chip.visibility != View.VISIBLE) chip.visibility = View.VISIBLE
             } else if (chip.visibility != View.GONE) {
@@ -5502,6 +5688,7 @@ class PureInputMethodService : InputMethodService() {
         activePinyinCandidates = emptyList()
         activePredictionWords = emptyList()
         candidateRowWrapper.visibility = View.GONE
+        predictionRowWrapper.visibility = View.GONE
         candDismissBtn.visibility = View.GONE
         candidateExpandBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
@@ -5682,6 +5869,7 @@ class PureInputMethodService : InputMethodService() {
         statusView.setTextColor(Color.parseColor(colorHex))
         statusStopVoiceBtn.visibility = if (showStopBtn) View.VISIBLE else View.GONE
         iconToolbar.visibility = View.GONE
+        candidateRowWrapper.visibility = View.GONE
         transientStatusRow.visibility = View.VISIBLE
     }
 
@@ -5692,14 +5880,21 @@ class PureInputMethodService : InputMethodService() {
         if (isEmojiSearchMode) {
             iconToolbar.visibility = View.GONE
             candidateRowWrapper.visibility = View.GONE
+            predictionRowWrapper.visibility = View.GONE
             emojiSearchHeaderRow.visibility = View.VISIBLE
             emojiSearchResultBar.visibility = View.VISIBLE
+        } else if (composingPinyin.isNotEmpty()) {
+            emojiSearchHeaderRow.visibility = View.GONE
+            emojiSearchResultBar.visibility = View.GONE
+            predictionRowWrapper.visibility = View.GONE
+            iconToolbar.visibility = View.GONE
+            candidateRowWrapper.visibility = View.VISIBLE
         } else {
             emojiSearchHeaderRow.visibility = View.GONE
             emojiSearchResultBar.visibility = View.GONE
+            candidateRowWrapper.visibility = View.GONE
             iconToolbar.visibility = View.VISIBLE
-            val hasCandidates = composingPinyin.isNotEmpty() || activePredictionWords.isNotEmpty()
-            candidateRowWrapper.visibility = if (hasCandidates) View.VISIBLE else View.GONE
+            predictionRowWrapper.visibility = if (activePredictionWords.isNotEmpty()) View.VISIBLE else View.GONE
         }
         updateToolbarIconTints()
     }

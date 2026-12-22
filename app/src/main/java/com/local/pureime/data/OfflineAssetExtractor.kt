@@ -7,7 +7,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 object OfflineAssetExtractor {
 
-    private const val ASSET_VERSION_TAG = "v1.0.21"
+    private const val ASSET_VERSION_TAG = "v1.0.22"
     private val fileLocks = ConcurrentHashMap<String, Any>()
 
     private fun lockFor(key: String): Any {
