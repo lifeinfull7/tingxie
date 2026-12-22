@@ -26,13 +26,16 @@ object CursorController {
 
     private var selectionAnchor: Int = -1
     private var selectionFocus: Int = -1
+    private var pendingVerticalSelect: Boolean = false
 
     fun resetAnchor() {
         selectionAnchor = -1
         selectionFocus = -1
+        pendingVerticalSelect = false
     }
 
     fun captureAnchor(ic: InputConnection?) {
+        pendingVerticalSelect = false
         val et = extractText(ic)
         if (et != null && et.text != null && et.selectionStart >= 0) {
             val len = et.text.length
@@ -43,6 +46,49 @@ object CursorController {
         } else {
             selectionAnchor = -1
             selectionFocus = -1
+        }
+    }
+
+    /**
+     * 在宿主 EditText 异步处理完 ↑/↓ 按键并回调 onUpdateSelection 后同步焦点与选区：
+     * - 标准输入框原生支持 SHIFT+DPAD_UP/DOWN 逐视觉行扩选，直接同步 selectionFocus 即可
+     * - 极少数会清掉选区的自定义输入框，在此按新光标位恢复 (selectionAnchor, newSelEnd)，保证严格 1 行 1 行选
+     */
+    fun onHostSelectionUpdated(
+        ic: InputConnection?,
+        newSelStart: Int,
+        newSelEnd: Int,
+        selectMode: Boolean
+    ) {
+        if (newSelStart < 0 || newSelEnd < 0) return
+        if (!selectMode) {
+            pendingVerticalSelect = false
+            selectionAnchor = newSelStart
+            selectionFocus = newSelEnd
+            return
+        }
+        if (newSelStart != newSelEnd) {
+            pendingVerticalSelect = false
+            if (selectionAnchor < 0) {
+                selectionAnchor = newSelStart
+                selectionFocus = newSelEnd
+            } else {
+                selectionFocus = when {
+                    newSelStart == selectionAnchor -> newSelEnd
+                    newSelEnd == selectionAnchor -> newSelStart
+                    else -> newSelEnd
+                }
+            }
+            return
+        }
+        // 选区被宿主意外收起但光标确实上下移动了 1 视觉行：按锚点恢复选区
+        if (pendingVerticalSelect && selectionAnchor >= 0 && newSelEnd != selectionAnchor) {
+            pendingVerticalSelect = false
+            selectionFocus = newSelEnd
+            ic?.setSelection(selectionAnchor, newSelEnd)
+        } else {
+            pendingVerticalSelect = false
+            selectionFocus = newSelEnd
         }
     }
 
@@ -132,67 +178,25 @@ object CursorController {
         }
     }
 
+    /**
+     * 严格逐视觉行上下移动/选字：
+     * 直接发送单次原生 DPAD_UP / DPAD_DOWN（选择模式附带 SHIFT_LEFT），
+     * 彻底移除会导致跨段连跳 3~5 行的同步 IPC 竞态回退逻辑，由宿主 Layout 精确按单行步进。
+     */
     fun moveVertical(ic: InputConnection?, down: Boolean, selectMode: Boolean) {
         if (ic == null) return
         val keyCode = if (down) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
         if (!selectMode) {
+            pendingVerticalSelect = false
             dispatchKey(ic, keyCode, 0)
             return
         }
 
-        // 选择模式下先记录起点锚点，发送完整 SHIFT_LEFT+方向键；若宿主未响应则按换行符精准扩展选区
-        val beforeEt = extractText(ic)
-        if (beforeEt != null && beforeEt.text != null) {
-            val len = beforeEt.text.length
-            if (selectionAnchor < 0 || selectionAnchor > len) {
-                selectionAnchor = beforeEt.selectionStart.coerceIn(0, len)
-            }
-            val beforeFocus = resolveCurrentFocus(beforeEt, len)
-            dispatchShiftedKey(ic, keyCode, 1)
-            val afterEt = extractText(ic)
-            if (afterEt != null && afterEt.text != null) {
-                val afterLen = afterEt.text.length
-                val s = afterEt.selectionStart.coerceIn(0, afterLen)
-                val e = afterEt.selectionEnd.coerceIn(0, afterLen)
-                if (s != e) {
-                    selectionFocus = if (s == selectionAnchor) e else s
-                    return
-                }
-                // 部分宿主会把光标移动但清掉选区，直接以锚点到新光标重新建立选区
-                if (e != beforeFocus) {
-                    applySelection(ic, afterEt, e, selectMode = true)
-                    return
-                }
-                // 兜底：按换行符上下跳一行并选中
-                val fallbackTarget = computeVerticalFallbackTarget(afterEt.text.toString(), beforeFocus, down)
-                if (fallbackTarget != beforeFocus) {
-                    applySelection(ic, afterEt, fallbackTarget, selectMode = true)
-                }
-            }
-            return
+        if (selectionAnchor < 0) {
+            captureAnchor(ic)
         }
-
+        pendingVerticalSelect = true
         dispatchShiftedKey(ic, keyCode, 1)
-    }
-
-    private fun computeVerticalFallbackTarget(text: String, pos: Int, down: Boolean): Int {
-        val len = text.length
-        if (len == 0) return 0
-        val p = pos.coerceIn(0, len)
-        val curLineStart = text.lastIndexOf('\n', (p - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
-        val col = p - curLineStart
-        if (down) {
-            val curLineEnd = text.indexOf('\n', p)
-            if (curLineEnd < 0) return len
-            val nextLineStart = curLineEnd + 1
-            val nextLineEnd = text.indexOf('\n', nextLineStart).let { if (it < 0) len else it }
-            return minOf(nextLineStart + col, nextLineEnd)
-        } else {
-            if (curLineStart == 0) return 0
-            val prevLineEnd = curLineStart - 1
-            val prevLineStart = text.lastIndexOf('\n', (prevLineEnd - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
-            return minOf(prevLineStart + col, prevLineEnd)
-        }
     }
 
     fun moveByWord(ic: InputConnection?, forward: Boolean, selectMode: Boolean) {

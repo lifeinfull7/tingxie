@@ -317,8 +317,9 @@ class PureInputMethodService : InputMethodService() {
     private var transSourceCharLen: Int = 0
     private var pendingVoiceForTranslate: Boolean = false
 
-    // 加密真实剪贴板 + 虚假读取保护面板
+    // 小企鹅/谷歌风格双列卡片剪贴板（保留全部加密与假占位保护功能）
     private lateinit var clipboardOverlay: LinearLayout
+    private lateinit var clipHeaderBar: LinearLayout
     private lateinit var clipHeaderTitle: TextView
     private lateinit var clipGuardToggleBtn: Button
     private lateinit var clipBackBtn: Button
@@ -427,8 +428,8 @@ class PureInputMethodService : InputMethodService() {
             if (repeatCursorAction == CursorAction.NONE) return
             executeCursorAction(repeatCursorAction)
             val delay = when (repeatCursorAction) {
-                CursorAction.WORD_LEFT, CursorAction.WORD_RIGHT -> 130L
-                CursorAction.UP, CursorAction.DOWN -> 105L
+                CursorAction.WORD_LEFT, CursorAction.WORD_RIGHT -> 140L
+                CursorAction.UP, CursorAction.DOWN -> 165L
                 else -> 65L
             }
             uiHandler.postDelayed(this, delay)
@@ -781,6 +782,7 @@ class PureInputMethodService : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        CursorController.onHostSelectionUpdated(currentInputConnection, newSelStart, newSelEnd, isCursorSelectMode)
         if (activePanel == BodyPanel.CURSOR_EDIT) {
             refreshCursorPreview()
         }
@@ -2718,7 +2720,11 @@ class PureInputMethodService : InputMethodService() {
                     stopCursorRepeat()
                     repeatCursorAction = action
                     executeCursorAction(action)
-                    uiHandler.postDelayed(cursorRepeatRunnable, 280L)
+                    val initialDelay = when (action) {
+                        CursorAction.UP, CursorAction.DOWN -> 420L
+                        else -> 280L
+                    }
+                    uiHandler.postDelayed(cursorRepeatRunnable, initialDelay)
                     true
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -3658,8 +3664,8 @@ class PureInputMethodService : InputMethodService() {
     private fun buildClipboardOverlay() {
         clipboardOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.overlayBg))
-            setPadding(dp(6), dp(3), dp(6), dp(3))
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setPadding(dp(4), dp(2), dp(4), dp(3))
             visibility = View.GONE
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(
@@ -3668,24 +3674,55 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        val headerRow = LinearLayout(this).apply {
+        // 谷歌/小企鹅风格极简顶栏：圆形 ← 返回 | 剪贴板标题 | 快捷动作胶囊（复制/剪切/占位/伪装/清空）
+        clipHeaderBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(3))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(24)
-            ).apply { bottomMargin = dp(3) }
+                dp(32)
+            )
         }
+
+        clipBackBtn = Button(this).apply {
+            text = "←"
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f)
+            includeFontPadding = false
+            stateListAnimator = null
+            elevation = 0f
+            setTextColor(Color.parseColor(currentTheme.funcKeyText))
+            background = keyBg(currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 14)
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { marginEnd = dp(6) }
+            setOnClickListener { showBodyPanel(BodyPanel.QWERTY) }
+        }
+
         clipHeaderTitle = TextView(this).apply {
-            text = "🔒 真实剪贴板 · 假占位护盾"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+            text = "剪贴板"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
             includeFontPadding = false
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextColor(Color.parseColor(currentTheme.statusPinyinText))
+            setTextColor(Color.parseColor(currentTheme.keyText))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        clipGuardToggleBtn = makeCompactPill("伪装:开", currentTheme.accentBg, currentTheme.accentText, 21) {
+
+        clipSafeCopyBtn = makeCompactPill("复制", currentTheme.keyNormalBg, currentTheme.keyText, 24) {
+            performSafeCopyOrCut(isCut = false)
+        }
+        clipSafeCutBtn = makeCompactPill("剪切", currentTheme.keyNormalBg, currentTheme.keyText, 24) {
+            performSafeCopyOrCut(isCut = true)
+        }
+        clipDecoyNowBtn = makeCompactPill("占位", currentTheme.keyNormalBg, currentTheme.keyText, 24) {
+            val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
+            flashStatus("系统剪贴板已伪装为: $decoy", currentTheme.statusWarnText)
+        }
+        clipGuardToggleBtn = makeCompactPill("护盾开", currentTheme.accentBg, currentTheme.accentText, 24) {
             decoyClipboardGuard = !decoyClipboardGuard
             val cur = CryptoStore.loadSettings(this)
             CryptoStore.saveSettings(this, cur.copy(decoyClipboardGuard = decoyClipboardGuard))
@@ -3697,45 +3734,27 @@ class PureInputMethodService : InputMethodService() {
                 flashStatus("已关闭自动拦截伪装", currentTheme.statusWarnText)
             }
         }
-        clipBackBtn = makeCompactPill("返回", currentTheme.secondaryAccentBg, "#FFFFFF", 21) {
-            showBodyPanel(BodyPanel.QWERTY)
-        }
-        headerRow.addView(clipHeaderTitle)
-        headerRow.addView(clipGuardToggleBtn)
-        headerRow.addView(clipBackBtn)
-        clipboardOverlay.addView(headerRow)
-
-        val opsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(26)
-            ).apply { bottomMargin = dp(4) }
-        }
-        clipSafeCopyBtn = makeCompactClipOpBtn("安全复制", true) {
-            performSafeCopyOrCut(isCut = false)
-        }
-        clipSafeCutBtn = makeCompactClipOpBtn("安全剪切", true) {
-            performSafeCopyOrCut(isCut = true)
-        }
-        clipDecoyNowBtn = makeCompactClipOpBtn("写假占位", false) {
-            val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
-            flashStatus("系统剪贴板已伪装为: $decoy", currentTheme.statusWarnText)
-        }
-        clipClearUnpinnedBtn = makeCompactClipOpBtn("清未置顶", false) {
+        clipClearUnpinnedBtn = makeCompactPill("清空", currentTheme.funcKeyBg, currentTheme.funcKeyText, 24) {
             EncryptedClipboardManager.clearUnpinned(this)
             renderClipboardVaultList()
         }
-        opsRow.addView(clipSafeCopyBtn)
-        opsRow.addView(clipSafeCutBtn)
-        opsRow.addView(clipDecoyNowBtn)
-        opsRow.addView(clipClearUnpinnedBtn)
-        clipboardOverlay.addView(opsRow)
 
+        clipHeaderBar.addView(clipBackBtn)
+        clipHeaderBar.addView(clipHeaderTitle)
+        clipHeaderBar.addView(clipSafeCopyBtn)
+        clipHeaderBar.addView(clipSafeCutBtn)
+        clipHeaderBar.addView(clipDecoyNowBtn)
+        clipHeaderBar.addView(clipGuardToggleBtn)
+        clipHeaderBar.addView(clipClearUnpinnedBtn)
+        clipboardOverlay.addView(clipHeaderBar)
+
+        // 双列卡片流滚动区（复刻小企鹅 + Gboard 卡片网格视觉）
         clipListContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(4))
         }
         val listScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
             addView(clipListContainer)
         }
@@ -3801,11 +3820,11 @@ class PureInputMethodService : InputMethodService() {
     private fun updateClipboardGuardBtn() {
         if (!::clipGuardToggleBtn.isInitialized) return
         val t = currentTheme
-        clipGuardToggleBtn.text = if (decoyClipboardGuard) "伪装:开" else "伪装:关"
+        clipGuardToggleBtn.text = if (decoyClipboardGuard) "护盾开" else "护盾关"
         clipGuardToggleBtn.setTextColor(Color.parseColor(if (decoyClipboardGuard) t.accentText else t.funcKeyText))
         clipGuardToggleBtn.background = roundedBg(
             if (decoyClipboardGuard) t.accentBg else t.funcKeyBg,
-            5
+            12
         )
     }
 
@@ -3861,6 +3880,172 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
+    private fun makeClipboardCardBg(normalHex: String, pressedHex: String, strokeHex: String): StateListDrawable {
+        val normal = GradientDrawable().apply {
+            setColor(Color.parseColor(normalHex))
+            cornerRadius = dp(10).toFloat()
+            setStroke(dp(1), Color.parseColor(strokeHex))
+        }
+        val pressed = GradientDrawable().apply {
+            setColor(Color.parseColor(pressedHex))
+            cornerRadius = dp(10).toFloat()
+            setStroke(dp(1), Color.parseColor(strokeHex))
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun buildClipboardCard(item: VaultClipItem): LinearLayout {
+        val t = currentTheme
+        val cardBorderHex = if (item.pinned) t.accentBg else t.funcKeyBg
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeClipboardCardBg(t.keyNormalBg, t.keyPressedBg, cardBorderHex)
+            setPadding(dp(9), dp(7), dp(7), dp(5))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                1f
+            ).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+            setOnClickListener {
+                currentInputConnection?.commitText(item.text, 1)
+            }
+            setOnLongClickListener {
+                EncryptedClipboardManager.togglePin(this@PureInputMethodService, item.id)
+                renderClipboardVaultList()
+                true
+            }
+        }
+
+        val display = if (isPasswordLocked) {
+            "•••••• (${item.text.length}字)"
+        } else {
+            val cleaned = item.text.trim()
+            if (cleaned.length > 64) cleaned.take(64) + "…" else cleaned
+        }
+
+        val bodyTv = TextView(this).apply {
+            text = display
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12f)
+            includeFontPadding = false
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setTextColor(Color.parseColor(t.keyText))
+            maxLines = 3
+            minLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        val footerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(20)
+            ).apply { topMargin = dp(4) }
+        }
+
+        val metaTv = TextView(this).apply {
+            text = if (item.pinned) "已置顶" else "${item.text.length}字"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 9.5f)
+            includeFontPadding = false
+            setTextColor(Color.parseColor(if (item.pinned) (if (t.isLight) t.accentBg else t.statusPinyinText) else t.idleHintText))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val pinIconBtn = TextView(this).apply {
+            text = if (item.pinned) "📌" else "置顶"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, if (item.pinned) 11f else 9.5f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(if (item.pinned) t.accentText else t.idleHintText))
+            background = keyBg(
+                if (item.pinned) t.accentBg else t.candidateBarBg,
+                t.funcKeyBg,
+                9
+            )
+            setPadding(dp(5), dp(1), dp(5), dp(1))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(18)
+            ).apply { marginEnd = dp(4) }
+            setOnClickListener {
+                EncryptedClipboardManager.togglePin(this@PureInputMethodService, item.id)
+                renderClipboardVaultList()
+            }
+        }
+
+        val delIconBtn = TextView(this).apply {
+            text = "✕"
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+            includeFontPadding = false
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(t.idleHintText))
+            background = keyBg(t.candidateBarBg, t.toolbarShredBg, 9)
+            setPadding(dp(5), dp(1), dp(5), dp(1))
+            layoutParams = LinearLayout.LayoutParams(dp(20), dp(18))
+            setOnClickListener {
+                EncryptedClipboardManager.deleteItem(this@PureInputMethodService, item.id)
+                renderClipboardVaultList()
+            }
+        }
+
+        footerRow.addView(metaTv)
+        footerRow.addView(pinIconBtn)
+        footerRow.addView(delIconBtn)
+
+        card.addView(bodyTv)
+        card.addView(footerRow)
+        return card
+    }
+
+    private fun appendClipboardCardSection(title: String?, items: List<VaultClipItem>) {
+        if (items.isEmpty()) return
+        val t = currentTheme
+        if (!title.isNullOrEmpty()) {
+            clipListContainer.addView(TextView(this).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10f)
+                typeface = Typeface.DEFAULT_BOLD
+                includeFontPadding = false
+                setTextColor(Color.parseColor(t.idleHintText))
+                setPadding(dp(5), dp(4), dp(5), dp(2))
+            })
+        }
+
+        var idx = 0
+        while (idx < items.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            row.addView(buildClipboardCard(items[idx]))
+            if (idx + 1 < items.size) {
+                row.addView(buildClipboardCard(items[idx + 1]))
+            } else {
+                // 单数末尾占位，保持双列卡片严格等宽
+                row.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f).apply {
+                        setMargins(dp(3), dp(3), dp(3), dp(3))
+                    }
+                })
+            }
+            clipListContainer.addView(row)
+            idx += 2
+        }
+    }
+
     private fun renderClipboardVaultList() {
         if (!::clipListContainer.isInitialized) return
         updateClipboardGuardBtn()
@@ -3871,73 +4056,50 @@ class PureInputMethodService : InputMethodService() {
         }
 
         cachedVaultClips = EncryptedClipboardManager.loadHistory(this)
-        clipHeaderTitle.text = "🔒 真实剪贴板(${cachedVaultClips.size}条) · 系统板仅假占位"
+        clipHeaderTitle.text = if (cachedVaultClips.isEmpty()) "剪贴板" else "剪贴板 · ${cachedVaultClips.size}"
         clipListContainer.removeAllViews()
 
         if (cachedVaultClips.isEmpty()) {
-            clipListContainer.addView(TextView(this).apply {
-                text = "暂无加密剪贴记录。点上方“安全复制”可将文字直接加密存进这里，真实内容不进系统剪贴板。"
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
-                includeFontPadding = false
-                setTextColor(Color.parseColor(t.idleHintText))
-                setPadding(dp(6), dp(8), dp(6), dp(8))
-            })
-            return
-        }
-
-        for (item in cachedVaultClips) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = keyBg(t.keyNormalBg, t.keyPressedBg, 5)
-                setPadding(dp(7), dp(4), dp(5), dp(4))
+            val emptyBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(16), dp(36), dp(16), dp(24))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(3) }
+                )
             }
-
-            val prefix = if (item.pinned) "📌 " else ""
-            val singleLine = item.text.replace("\n", " ↵ ")
-            val display = if (isPasswordLocked) {
-                "${prefix}•••••• (${item.text.length}字 · 点击直输)"
-            } else {
-                val clipped = if (singleLine.length > 48) singleLine.take(48) + "…" else singleLine
-                "$prefix$clipped"
-            }
-
-            val tv = TextView(this).apply {
-                text = display
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11f)
+            emptyBox.addView(TextView(this).apply {
+                text = "剪贴板为空"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13f)
+                typeface = Typeface.DEFAULT_BOLD
                 includeFontPadding = false
+                gravity = Gravity.CENTER
                 setTextColor(Color.parseColor(t.keyText))
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.END
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                setOnClickListener {
-                    currentInputConnection?.commitText(item.text, 1)
-                    flashStatus("已解密直输上屏(未走系统剪贴板)", currentTheme.statusNormalText)
-                }
-            }
+            })
+            emptyBox.addView(TextView(this).apply {
+                text = "复制的文本会自动加密存入此处\n系统剪贴板仅保留无意义假占位"
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 10.5f)
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                setLineSpacing(dp(3).toFloat(), 1.0f)
+                setTextColor(Color.parseColor(t.idleHintText))
+                setPadding(0, dp(6), 0, 0)
+            })
+            clipListContainer.addView(emptyBox)
+            return
+        }
 
-            val pinBtn = makeCompactPill(
-                if (item.pinned) "取消" else "置顶",
-                if (item.pinned) t.accentBg else t.funcKeyBg,
-                if (item.pinned) t.accentText else t.funcKeyText,
-                21
-            ) {
-                EncryptedClipboardManager.togglePin(this, item.id)
-                renderClipboardVaultList()
-            }
-            val delBtn = makeCompactPill("删", t.toolbarShredBg, "#FFFFFF", 21) {
-                EncryptedClipboardManager.deleteItem(this, item.id)
-                renderClipboardVaultList()
-            }
+        val pinnedItems = cachedVaultClips.filter { it.pinned }
+        val recentItems = cachedVaultClips.filterNot { it.pinned }
 
-            row.addView(tv)
-            row.addView(pinBtn)
-            row.addView(delBtn)
-            clipListContainer.addView(row)
+        if (pinnedItems.isNotEmpty() && recentItems.isNotEmpty()) {
+            appendClipboardCardSection("已置顶", pinnedItems)
+            appendClipboardCardSection("最近", recentItems)
+        } else if (pinnedItems.isNotEmpty()) {
+            appendClipboardCardSection("已置顶", pinnedItems)
+        } else {
+            appendClipboardCardSection("最近", recentItems)
         }
     }
 
@@ -4569,18 +4731,19 @@ class PureInputMethodService : InputMethodService() {
         }
 
         if (::clipboardOverlay.isInitialized) {
-            clipboardOverlay.setBackgroundColor(Color.parseColor(theme.overlayBg))
-            clipHeaderTitle.setTextColor(Color.parseColor(theme.statusPinyinText))
-            updateClipboardGuardBtn()
-            clipBackBtn.background = roundedBg(theme.secondaryAccentBg, 5)
-            clipSafeCopyBtn.setTextColor(Color.parseColor(theme.accentText))
-            clipSafeCopyBtn.background = keyBg(theme.accentBg, theme.accentPressedBg, 5)
-            clipSafeCutBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            clipSafeCutBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 5)
+            clipboardOverlay.setBackgroundColor(Color.parseColor(theme.rootBg))
+            clipHeaderTitle.setTextColor(Color.parseColor(theme.keyText))
+            clipBackBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            clipBackBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 14)
+            clipSafeCopyBtn.setTextColor(Color.parseColor(theme.keyText))
+            clipSafeCopyBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 12)
+            clipSafeCutBtn.setTextColor(Color.parseColor(theme.keyText))
+            clipSafeCutBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 12)
             clipDecoyNowBtn.setTextColor(Color.parseColor(theme.keyText))
-            clipDecoyNowBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 5)
-            clipClearUnpinnedBtn.setTextColor(Color.parseColor(theme.keyText))
-            clipClearUnpinnedBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 5)
+            clipDecoyNowBtn.background = keyBg(theme.keyNormalBg, theme.keyPressedBg, 12)
+            clipClearUnpinnedBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            clipClearUnpinnedBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 12)
+            updateClipboardGuardBtn()
             if (activePanel == BodyPanel.CLIPBOARD) renderClipboardVaultList()
         }
 
