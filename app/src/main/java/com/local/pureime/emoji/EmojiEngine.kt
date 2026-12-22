@@ -41,6 +41,17 @@ class EmojiEngine(private val context: Context) {
             7 to "符号与数字",
             8 to "国家与旗帜"
         )
+
+        // 核心心形表情家族（按视觉常用度排序，搜 心/xin/爱心/红心/heart 时全部紧跟红心 ❤️ 排在最前）
+        private val CORE_HEART_ORDER: Map<String, Int> = linkedMapOf(
+            "❤️" to 0, "❤" to 0,
+            "🩷" to 1, "🧡" to 2, "💛" to 3, "💚" to 4, "💙" to 5, "🩵" to 6,
+            "💜" to 7, "🖤" to 8, "🩶" to 9, "🤍" to 10, "🤎" to 11,
+            "💔" to 12, "❤️‍🔥" to 13, "❤️‍🩹" to 14, "💕" to 15, "💞" to 16,
+            "💓" to 17, "💗" to 18, "💖" to 19, "💘" to 20, "💝" to 21,
+            "❣️" to 22, "❣" to 22, "💟" to 23, "♥️" to 24, "♥" to 24,
+            "🫶" to 25, "💌" to 26, "🥰" to 27, "😍" to 28, "😘" to 29
+        )
     }
 
     @Volatile
@@ -116,8 +127,6 @@ class EmojiEngine(private val context: Context) {
     /**
      * 支持中文词（心/红心/笑/猫/中国/问号/火箭）、全拼（xin/hongxin/xiao）、简拼（hx/kx/zg）、
      * 英文（heart/smile/flag）和数字（1/2/10）毫秒级离线搜索。
-     * extraChineseQueries 由 PinyinEngine 自动提供（例如输入 xin 时同时带入 ["心", "新", "信"]），
-     * 精确词匹配权重远高于前缀模糊匹配，确保输入 心/xin 时红心 ❤️ 排在首位。
      */
     fun search(
         rawQuery: String,
@@ -134,25 +143,40 @@ class EmojiEngine(private val context: Context) {
             .distinct()
 
         val isHeartQuery = q == "心" || q == "红心" || q == "爱心" || q == "xin" || q == "hongxin" ||
-            q == "aixin" || q == "heart" || cleanChinese.firstOrNull() == "心" || cleanChinese.firstOrNull() == "红心"
+            q == "aixin" || q == "heart" || cleanChinese.contains("心") || cleanChinese.contains("红心") ||
+            cleanChinese.contains("爱心")
+
+        val isExplicitFlagQuery = q.contains("旗") || q.contains("国") || q.contains("flag") ||
+            q == "zg" || q.length >= 5 || cleanChinese.any { it.length >= 2 && (it.contains("国") || it.contains("旗")) }
 
         val scored = ArrayList<Pair<Int, EmojiEntry>>()
         for (entry in allEmojis) {
             var score = scoreDirectQuery(entry, q)
 
-            // 同步匹配拼音解码出的高频中文词（首候选权重最高，如 xin -> 心）
+            // 同步匹配拼音解码出的高频中文词（使用温和顺位衰减，避免同音字“新”压垮“心”）
             for ((idx, zh) in cleanChinese.withIndex()) {
-                val zhScore = scoreChineseTerm(entry, zh, isPrimary = (idx == 0))
+                val zhScore = scoreChineseTerm(entry, zh, rankIdx = idx)
                 if (zhScore > score) score = zhScore
             }
 
-            // 经典红心 ❤️ / 心形家族在搜 心/红心/xin/heart 时确保置顶不被冷门前缀词挤出
-            if (isHeartQuery && score > 0) {
-                if (entry.emoji == "❤️" || entry.emoji == "❤") {
-                    score += 220
-                } else if (entry.nameZh.contains("心") && entry.category == 0) {
-                    score += 60
+            // 搜 心/xin/红心/爱心/heart 时：把全部心形及相关表情聚拢到最前面，按常用心形顺序整齐排列
+            if (isHeartQuery) {
+                val coreOrder = CORE_HEART_ORDER[entry.emoji] ?: CORE_HEART_ORDER[entry.emoji.replace("\ufe0f", "")]
+                val isHeartRelated = coreOrder != null ||
+                    (entry.category != 8 && (entry.nameZh.contains("心") || entry.keywordsLower.contains("心") || entry.keywordsLower.contains("heart")))
+                if (coreOrder != null) {
+                    // 红心 ❤️ 1500，其余彩色心/心碎/双心/跳动的心等 1470~1410，绝对高于任何非心形表情和国旗
+                    val heartScore = if (coreOrder == 0) 1500 else (1470 - coreOrder * 2)
+                    if (heartScore > score) score = heartScore
+                } else if (isHeartRelated) {
+                    val relatedScore = maxOf(score, 1180)
+                    score = relatedScore
                 }
+            }
+
+            // 非明确搜国家/国旗时，适度降低国旗分类 (cat==8) 权重，避免“新”字国旗抢占前排
+            if (score > 0 && entry.category == 8 && !isExplicitFlagQuery) {
+                score = maxOf(100, score - 260)
             }
 
             if (score > 0) {
@@ -179,17 +203,17 @@ class EmojiEngine(private val context: Context) {
         }
     }
 
-    private fun scoreChineseTerm(entry: EmojiEntry, zh: String, isPrimary: Boolean): Int {
+    private fun scoreChineseTerm(entry: EmojiEntry, zh: String, rankIdx: Int): Int {
         val nameLower = entry.nameZh.lowercase()
-        val bonus = if (isPrimary) 0 else -180
+        val decay = minOf(rankIdx * 25, 120)
         val base = when {
             nameLower == zh -> 1020
             matchesExactToken(entry.keywordsLower, zh) -> 940
             nameLower.contains(zh) -> 860
-            entry.keywordsLower.contains(zh) -> 600
+            entry.keywordsLower.contains(zh) -> 620
             else -> 0
         }
-        return if (base > 0) maxOf(100, base + bonus) else 0
+        return if (base > 0) maxOf(100, base - decay) else 0
     }
 
     private fun matchesExactToken(spaceSeparated: String, q: String): Boolean {

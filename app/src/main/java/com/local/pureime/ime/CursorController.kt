@@ -254,11 +254,14 @@ object CursorController {
         val et = extractText(ic)
         if (et != null && et.text != null) {
             val len = et.text.length
-            val focus = resolveCurrentFocus(et, len)
-            ic.setSelection(focus, focus)
-            selectionAnchor = focus
-            selectionFocus = focus
+            val endPos = maxOf(et.selectionStart, et.selectionEnd).coerceIn(0, len)
+            ic.setSelection(endPos, endPos)
+            selectionAnchor = endPos
+            selectionFocus = endPos
         } else {
+            if (hasActiveSelection(ic)) {
+                dispatchKey(ic, KeyEvent.KEYCODE_DPAD_RIGHT, 0)
+            }
             resetAnchor()
         }
     }

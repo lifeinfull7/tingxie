@@ -134,6 +134,8 @@ CHAT_HIGH_FREQ_BOOST = [
     ("锁门", "suo men"), ("带钥匙", "dai yao shi"), ("钥匙", "yao shi"), ("门禁卡", "men jin ka"),
     ("打字", "da zi"), ("输入法", "shu ru fa"), ("语音", "yu yin"), ("识别", "shi bie"),
     ("语音识别", "yu yin shi bie"), ("文字", "wen zi"), ("词语", "ci yu"), ("表情", "biao qing"),
+    ("删除", "shan chu"), ("删掉", "shan diao"), ("删了", "shan le"), ("复制", "fu zhi"),
+    ("粘贴", "zhan tie"), ("剪切", "jian qie"), ("全选", "quan xuan"), ("取消", "qu xiao"), ("确定", "que ding"),
     ("剪贴板", "jian tie ban"), ("翻译", "fan yi"), ("光标", "guang biao"), ("搜索", "sou suo"),
     ("电子", "dian zi"), ("地址", "di zhi"), ("独自", "du zi"), ("肚子", "du zi"),
     ("点子", "dian zi"), ("段子", "duan zi"), ("袋子", "dai zi"), ("大字", "da zi"),

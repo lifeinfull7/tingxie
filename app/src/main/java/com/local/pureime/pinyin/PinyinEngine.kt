@@ -347,6 +347,92 @@ class PinyinEngine(private val context: Context) {
      * 检查数据库中的音节序列 (如 "da zi") 是否匹配用户混拼切分 (如 ["d", "zi"])。
      * 返回匹配加分：>0 表示匹配，0 表示不匹配。
      */
+    /**
+     * 针对平翘舌 (z/zh, c/ch, s/sh)、前后鼻音 (an/ang, en/eng, in/ing) 与 n/l 生成合法标准全拼变体，
+     * 例如 sanchu -> ["shanchu", "sancu", "shancu", "sangchu", "shangchu"]。
+     */
+    private fun generateFuzzyFullPinyins(input: String, maxVariants: Int = 18): List<String> {
+        val segs = segmentSyllables(input)
+        if (segs.isEmpty() || segs.size > 5) return emptyList()
+        // 仅当全部切分段都是完整音节（或至少首尾为有效音节）时生成精确全拼模糊变体
+        if (segs.any { it !in VALID_SYLLABLES }) return emptyList()
+
+        val perSegOptions = segs.map { syl -> fuzzySyllableVariants(syl) }
+        if (perSegOptions.all { it.size <= 1 }) return emptyList()
+
+        val out = LinkedHashSet<String>()
+        val sb = StringBuilder()
+
+        fun build(idx: Int, changedCount: Int) {
+            if (out.size >= maxVariants) return
+            if (idx == perSegOptions.size) {
+                if (changedCount > 0) {
+                    val joined = sb.toString()
+                    if (joined != input) out.add(joined)
+                }
+                return
+            }
+            val opts = perSegOptions[idx]
+            val prevLen = sb.length
+            for ((optIdx, opt) in opts.withIndex()) {
+                val nextChanged = changedCount + if (optIdx > 0) 1 else 0
+                if (nextChanged > 2) continue
+                sb.append(opt)
+                build(idx + 1, nextChanged)
+                sb.setLength(prevLen)
+                if (out.size >= maxVariants) return
+            }
+        }
+
+        build(0, 0)
+        return out.toList()
+    }
+
+    private fun fuzzySyllableVariants(syl: String): List<String> {
+        val list = LinkedHashSet<String>()
+        list.add(syl)
+
+        // 1. 平翘舌互换 (s<->sh, z<->zh, c<->ch)
+        val retro = when {
+            syl.startsWith("zh") -> "z" + syl.substring(2)
+            syl.startsWith("ch") -> "c" + syl.substring(2)
+            syl.startsWith("sh") -> "s" + syl.substring(2)
+            syl.startsWith("z") -> "zh" + syl.substring(1)
+            syl.startsWith("c") -> "ch" + syl.substring(1)
+            syl.startsWith("s") -> "sh" + syl.substring(1)
+            else -> null
+        }
+        if (retro != null && retro in VALID_SYLLABLES) list.add(retro)
+
+        // 2. 前后鼻音互换 (an<->ang, en<->eng, in<->ing)
+        val nasal = when {
+            syl.endsWith("ang") || syl.endsWith("eng") || syl.endsWith("ing") -> syl.dropLast(1)
+            syl.endsWith("an") || syl.endsWith("en") || syl.endsWith("in") -> "${syl}g"
+            else -> null
+        }
+        if (nasal != null && nasal in VALID_SYLLABLES) list.add(nasal)
+
+        // 3. 平翘舌 + 前后鼻音同时模糊（如 sang <-> shan）
+        if (retro != null) {
+            val retroNasal = when {
+                retro.endsWith("ang") || retro.endsWith("eng") || retro.endsWith("ing") -> retro.dropLast(1)
+                retro.endsWith("an") || retro.endsWith("en") || retro.endsWith("in") -> "${retro}g"
+                else -> null
+            }
+            if (retroNasal != null && retroNasal in VALID_SYLLABLES) list.add(retroNasal)
+        }
+
+        // 4. n <-> l 模糊音
+        val nl = when {
+            syl.startsWith("n") -> "l" + syl.substring(1)
+            syl.startsWith("l") -> "n" + syl.substring(1)
+            else -> null
+        }
+        if (nl != null && nl in VALID_SYLLABLES) list.add(nl)
+
+        return list.toList()
+    }
+
     private fun matchSpacedPinyin(wordPySpaced: String, querySegs: List<String>, allowFuzzy: Boolean): Int {
         val wSegs = wordPySpaced.split(' ')
         if (wSegs.size != querySegs.size) return 0
@@ -414,6 +500,25 @@ class PinyinEngine(private val context: Context) {
                 val w = c.getString(0)
                 val f = c.getLong(1)
                 putCandidate(w, input.length, 5_000_000_000L + f * 10L)
+            }
+        }
+
+        // 1.5 模糊音直接全拼索引匹配（如 sanchu -> shanchu 删除, zidao -> zhidao 知道, cufang -> chufang 厨房, an/ang, en/eng, in/ing, n/l）
+        // 直接命中 idx_full_py B-Tree 索引，毫秒级返回且不受 initials 扫描条数截断影响
+        if (input.length in 2..20) {
+            val fuzzyFullPys = generateFuzzyFullPinyins(input, maxVariants = 18)
+            for ((vIdx, fuzzyPy) in fuzzyFullPys.withIndex()) {
+                val rankPenalty = vIdx.toLong() * 5_000_000L
+                database.rawQuery(
+                    "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT 24",
+                    arrayOf(fuzzyPy)
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val w = c.getString(0)
+                        val f = c.getLong(1)
+                        putCandidate(w, input.length, 4_750_000_000L - rankPenalty + f * 10L)
+                    }
+                }
             }
         }
 

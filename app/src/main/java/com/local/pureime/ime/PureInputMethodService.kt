@@ -2206,9 +2206,9 @@ class PureInputMethodService : InputMethodService() {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        cursorGestureTileBtn = makeCompactCursorBtn("长按滑控", 11f, false, onClick = null).apply {
+        cursorGestureTileBtn = makeCompactCursorBtn("长按滑控", 11f, true, onClick = null).apply {
             typeface = Typeface.DEFAULT_BOLD
-            background = keyBg(currentTheme.keyNormalBg, currentTheme.accentBg, 6)
+            background = keyBg(currentTheme.funcKeyBg, currentTheme.accentBg, 6)
         }
         attachFreeSlideTileTouch(cursorGestureTileBtn)
 
@@ -2252,7 +2252,7 @@ class PureInputMethodService : InputMethodService() {
         val leftBtn = makeCompactCursorBtn("←", 16f, false, onClick = null)
         attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
 
-        cursorSelectToggleBtn = makeCompactCursorBtn("选择", 11.5f, true) {
+        cursorSelectToggleBtn = makeCompactCursorBtn("选择", 11.5f, false) {
             isSelectAllCutReady = false
             updateSelectAllCutBtnStyle()
             if (!isCursorSelectMode) {
@@ -2271,11 +2271,13 @@ class PureInputMethodService : InputMethodService() {
 
         val safeCopyBtn = makeCompactCursorBtn("复制", 11.5f, true) {
             performSafeCopyOrCut(isCut = false)
+            CursorController.collapseSelection(currentInputConnection)
             isSelectAllCutReady = false
             isCursorSelectMode = false
             CursorController.resetAnchor()
             updateSelectAllCutBtnStyle()
             updateCursorSelectBtnStyle()
+            uiHandler.postDelayed({ refreshCursorPreview() }, 25L)
         }
         cursorFuncBtns.addAll(listOf(wordLeftBtn, safeCopyBtn))
         cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
@@ -2385,10 +2387,10 @@ class PureInputMethodService : InputMethodService() {
         if (!::cursorSelectToggleBtn.isInitialized) return
         val t = currentTheme
         cursorSelectToggleBtn.text = "选择"
-        cursorSelectToggleBtn.setTextColor(Color.parseColor(if (isCursorSelectMode) t.accentText else t.funcKeyText))
+        cursorSelectToggleBtn.setTextColor(Color.parseColor(if (isCursorSelectMode) t.accentText else t.keyText))
         cursorSelectToggleBtn.background = keyBg(
-            if (isCursorSelectMode) t.accentBg else t.funcKeyBg,
-            t.accentPressedBg,
+            if (isCursorSelectMode) t.accentBg else t.keyNormalBg,
+            if (isCursorSelectMode) t.accentPressedBg else t.keyPressedBg,
             6
         )
     }
@@ -4320,8 +4322,8 @@ class PureInputMethodService : InputMethodService() {
             cursorDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 6)
             cursorBackBtn.setTextColor(Color.parseColor(theme.accentText))
             cursorBackBtn.background = keyBg(theme.secondaryAccentBg, theme.secondaryAccentPressedBg, 6)
-            cursorGestureTileBtn.setTextColor(Color.parseColor(theme.keyText))
-            cursorGestureTileBtn.background = keyBg(theme.keyNormalBg, theme.accentBg, 8)
+            cursorGestureTileBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            cursorGestureTileBtn.background = keyBg(theme.funcKeyBg, theme.accentBg, 6)
             if (::cursorGesturePadView.isInitialized) {
                 cursorGesturePadView.applyColors(
                     isLight = theme.isLight,
