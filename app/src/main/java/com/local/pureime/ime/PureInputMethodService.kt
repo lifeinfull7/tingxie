@@ -175,7 +175,7 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var candidateExpandBtn: Button
     private val candidatePool = ArrayList<TextView>(CANDIDATE_POOL_SIZE)
 
-    // 打完字后的下文联想栏（放在 topCandidateSlot 内，位于工具栏上方不遮挡图标）
+    // 打完字后的下文联想栏（移入 topBarFrame 与工具栏同行，彻底消除选词后输入框上跳）
     private lateinit var predictionRowWrapper: LinearLayout
     private lateinit var predictionScroll: HorizontalScrollView
     private lateinit var predictionContainer: LinearLayout
@@ -544,8 +544,7 @@ class PureInputMethodService : InputMethodService() {
         super.onComputeInsets(outInsets)
         if (!::keyboardShell.isInitialized || !::topCandidateSlot.isInitialized) return
         if (keyboardShell.height <= 0) return
-        val hasTopStrip = (::predictionRowWrapper.isInitialized && predictionRowWrapper.visibility == View.VISIBLE) ||
-            (::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE) ||
+        val hasTopStrip = (::emojiSearchHeaderRow.isInitialized && emojiSearchHeaderRow.visibility == View.VISIBLE) ||
             (::pyExpTopBar.isInitialized && pyExpTopBar.visibility == View.VISIBLE)
         val anchorView: View = if (hasTopStrip) topCandidateSlot else keyboardShell
         anchorView.getLocationInWindow(tmpInsetsLoc)
@@ -592,13 +591,13 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 透明顶槽（36dp 常驻占高零闪烁：放打完字联想条 / 表情搜索框 / 展开面板顶部拼音条）
+        // 1. 透明顶槽（36dp 常驻占高：仅用于表情搜索框 / 展开面板顶部拼音条；打字候选与选后联想均在下方工具栏同行，零上跳）
         buildIconToolbar()
         buildCandidateAndStatusBar()
         buildEmojiSearchResultBar()
-        topCandidateSlot.addView(predictionRowWrapper)
         topCandidateSlot.addView(emojiSearchHeaderRow)
         topBarFrame.addView(candidateRowWrapper)
+        topBarFrame.addView(predictionRowWrapper)
         topBarFrame.addView(emojiSearchResultBar)
         rootContainer.addView(topCandidateSlot)
 
@@ -1894,12 +1893,12 @@ class PureInputMethodService : InputMethodService() {
         candidateRowWrapper.addView(candidateScroll)
         candidateRowWrapper.addView(candidateExpandBtn)
 
-        // 层 2B：打完字后的上下文联想栏（放在 topCandidateSlot 内，位于工具栏正上方不遮挡工具图标）
+        // 层 2B：打完字后的上下文联想栏（与工具栏/状态栏列在同一行，点击右侧 ✕ 一键切回工具图标，永不顶起输入框）
         predictionRowWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor(currentTheme.candidateBarBg))
-            setPadding(dp(4), 0, dp(4), 0)
+            setBackgroundColor(Color.parseColor(currentTheme.rootBg))
+            setPadding(dp(2), 0, dp(2), 0)
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1910,7 +1909,7 @@ class PureInputMethodService : InputMethodService() {
         predictionContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            setPadding(dp(2), dp(2), dp(2), dp(2))
         }
         initPredictionPool()
 
@@ -1922,19 +1921,19 @@ class PureInputMethodService : InputMethodService() {
 
         candDismissBtn = Button(this).apply {
             text = "✕"
-            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12.5f)
             includeFontPadding = false
             stateListAnimator = null
             elevation = 0f
             isAllCaps = false
-            setTextColor(Color.parseColor(currentTheme.idleHintText))
-            background = keyBg(currentTheme.candidateBarBg, currentTheme.funcKeyBg, 6)
+            setTextColor(Color.parseColor(currentTheme.funcKeyText))
+            background = keyBg(currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 6)
             minWidth = 0
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply {
-                setMargins(dp(2), 0, dp(4), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(34), dp(30)).apply {
+                setMargins(dp(3), 0, dp(2), 0)
             }
             setOnClickListener {
                 showIdleStatusView()
@@ -2146,11 +2145,11 @@ class PureInputMethodService : InputMethodService() {
                 setTextColor(Color.parseColor(currentTheme.candidateNormalText))
                 background = keyBg(currentTheme.candidateNormalBg, currentTheme.candidatePressedBg, 8)
                 setPadding(dp(11), dp(3), dp(11), dp(3))
-                minHeight = dp(28)
+                minHeight = dp(30)
                 visibility = View.GONE
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(28)
+                    dp(30)
                 ).apply { setMargins(dp(3), 0, dp(3), 0) }
                 setOnClickListener {
                     onPredictionChipClicked(idx)
@@ -4371,7 +4370,7 @@ class PureInputMethodService : InputMethodService() {
         keyboardShell.setBackgroundColor(Color.parseColor(theme.rootBg))
         topBarFrame.setBackgroundColor(Color.parseColor(theme.rootBg))
         candidateRowWrapper.setBackgroundColor(Color.parseColor(theme.rootBg))
-        predictionRowWrapper.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
+        predictionRowWrapper.setBackgroundColor(Color.parseColor(theme.rootBg))
         transientStatusRow.setBackgroundColor(Color.parseColor(theme.candidateBarBg))
 
         for (i in 0 until CANDIDATE_POOL_SIZE) {
@@ -4393,8 +4392,8 @@ class PureInputMethodService : InputMethodService() {
             candidateExpandBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
         }
         if (::candDismissBtn.isInitialized) {
-            candDismissBtn.setTextColor(Color.parseColor(theme.idleHintText))
-            candDismissBtn.background = keyBg(theme.candidateBarBg, theme.funcKeyBg, 6)
+            candDismissBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            candDismissBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
         }
 
         if (::pinyinExpandedOverlay.isInitialized) {
@@ -4665,6 +4664,7 @@ class PureInputMethodService : InputMethodService() {
                         curSettings.copy(themeId = themeItem.id)
                     )
                     applyThemeInPlace(themeItem)
+                    KeyboardTheme.notifyThemeChanged(themeItem)
                     flashStatus("已切换皮肤：${themeItem.displayName}", currentTheme.statusNormalText)
                 }
             }
@@ -5663,9 +5663,9 @@ class PureInputMethodService : InputMethodService() {
         candidateExpandBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
             transientStatusRow.visibility = View.GONE
-            iconToolbar.visibility = View.VISIBLE
+            iconToolbar.visibility = View.GONE
+            predictionRowWrapper.visibility = View.VISIBLE
         }
-        predictionRowWrapper.visibility = View.VISIBLE
         candDismissBtn.visibility = View.VISIBLE
         predictionScroll.scrollTo(0, 0)
 
@@ -5870,6 +5870,7 @@ class PureInputMethodService : InputMethodService() {
         statusStopVoiceBtn.visibility = if (showStopBtn) View.VISIBLE else View.GONE
         iconToolbar.visibility = View.GONE
         candidateRowWrapper.visibility = View.GONE
+        predictionRowWrapper.visibility = View.GONE
         transientStatusRow.visibility = View.VISIBLE
     }
 
@@ -5889,12 +5890,18 @@ class PureInputMethodService : InputMethodService() {
             predictionRowWrapper.visibility = View.GONE
             iconToolbar.visibility = View.GONE
             candidateRowWrapper.visibility = View.VISIBLE
+        } else if (activePredictionWords.isNotEmpty()) {
+            emojiSearchHeaderRow.visibility = View.GONE
+            emojiSearchResultBar.visibility = View.GONE
+            candidateRowWrapper.visibility = View.GONE
+            iconToolbar.visibility = View.GONE
+            predictionRowWrapper.visibility = View.VISIBLE
         } else {
             emojiSearchHeaderRow.visibility = View.GONE
             emojiSearchResultBar.visibility = View.GONE
             candidateRowWrapper.visibility = View.GONE
+            predictionRowWrapper.visibility = View.GONE
             iconToolbar.visibility = View.VISIBLE
-            predictionRowWrapper.visibility = if (activePredictionWords.isNotEmpty()) View.VISIBLE else View.GONE
         }
         updateToolbarIconTints()
     }

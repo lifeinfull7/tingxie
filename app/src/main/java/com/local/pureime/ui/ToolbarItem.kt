@@ -43,12 +43,11 @@ object ToolbarCatalog {
     )
 
     val DEFAULT_IDS: List<String> = listOf(
-        ID_NUMPAD,
         ID_EMOJI,
-        ID_CURSOR,
         ID_TRANSLATE,
-        ID_CLIPBOARD,
-        ID_MIC
+        ID_MIC,
+        ID_CURSOR,
+        ID_CLIPBOARD
     )
 
     private val byIdMap: Map<String, ToolbarTool> = ALL.associateBy { it.id }
