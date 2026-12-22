@@ -591,7 +591,44 @@ class PinyinEngine(private val context: Context) {
             }
         }
 
-        return bestMap.values.sortedByDescending { it.score }.take(limit)
+        val ordered = bestMap.values.sortedByDescending { it.score }.take(limit).toMutableList()
+        injectSymbolCandidates(input, ordered, limit)
+        return ordered
+    }
+
+    /**
+     * 拼音快捷出符号：
+     * - 输入 dian（点）时，紧跟首候选后出现中等实心圆点 • (U+2022)
+     * - 输入 dengyu / dengy / dyu / dy（等于）时，候选前排出现等号 =
+     */
+    private fun injectSymbolCandidates(
+        input: String,
+        ordered: MutableList<PinyinCandidate>,
+        limit: Int
+    ) {
+        when (input) {
+            "dian" -> {
+                if (ordered.none { it.text == "\u2022" }) {
+                    val pos = minOf(1, ordered.size)
+                    ordered.add(pos, PinyinCandidate("\u2022", input.length, 5_000_000_000L))
+                }
+            }
+            "dengyu", "dengy", "dyu" -> {
+                if (ordered.none { it.text == "=" }) {
+                    val pos = minOf(1, ordered.size)
+                    ordered.add(pos, PinyinCandidate("=", input.length, 5_000_000_000L))
+                }
+            }
+            "dy" -> {
+                if (ordered.none { it.text == "=" }) {
+                    val pos = minOf(3, ordered.size)
+                    ordered.add(pos, PinyinCandidate("=", input.length, 3_200_000_000L))
+                }
+            }
+        }
+        while (ordered.size > limit) {
+            ordered.removeAt(ordered.lastIndex)
+        }
     }
 
     /**

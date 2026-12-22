@@ -432,12 +432,7 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    // 表情搜索成功后自动清空原搜索汉字，仅保留匹配表情陈列，可直接输入新汉字重新搜索
-    private val emojiSearchSettleClearRunnable = Runnable {
-        if (isEmojiSearchMode && activeEmojiSearchResults.isNotEmpty() && emojiSearchQuery.isNotEmpty()) {
-            clearEmojiSearchTextKeepResults()
-        }
-    }
+
 
     private val letterRows = listOf(
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
@@ -2206,24 +2201,17 @@ class PureInputMethodService : InputMethodService() {
         // 已移除顶部实时插入点预览条界面，所有光标定位与编辑功能完整保留
         // 4 行 × 5 列严格等宽等高布局：真四向十字方向键 (↑↓←→) 居中围绕等大的「长按滑控」
 
-        // Row 1 (1:1 复刻图2): 选择 | (空) | ↑ | (空) | 全选(按后自动变成剪切)
+        // Row 1: 长按滑控 | (空) | ↑ | (空) | 全选(按后自动变成剪切)
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        cursorSelectToggleBtn = makeCompactCursorBtn("选择", 11.5f, true) {
-            isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
-            if (!isCursorSelectMode) {
-                isCursorSelectMode = true
-                CursorController.captureAnchor(currentInputConnection)
-            } else {
-                isCursorSelectMode = false
-                CursorController.collapseSelection(currentInputConnection)
-            }
-            updateCursorSelectBtnStyle()
-            refreshCursorPreview()
+        cursorGestureTileBtn = makeCompactCursorBtn("长按滑控", 11f, false, onClick = null).apply {
+            typeface = Typeface.DEFAULT_BOLD
+            background = keyBg(currentTheme.keyNormalBg, currentTheme.accentBg, 6)
         }
+        attachFreeSlideTileTouch(cursorGestureTileBtn)
+
         val upBtn = makeCompactCursorBtn("↑", 16f, false, onClick = null)
         attachRepeatCursorTouch(upBtn, CursorAction.UP)
 
@@ -2246,32 +2234,37 @@ class PureInputMethodService : InputMethodService() {
             }
         }
         cursorPrimaryBtns.add(upBtn)
-        row1.addView(cursorSelectToggleBtn)
+        row1.addView(cursorGestureTileBtn)
         row1.addView(makeGridSpacer())
         row1.addView(upBtn)
         row1.addView(makeGridSpacer())
         row1.addView(cursorSelectAllCutBtn)
         cursorEditOverlay.addView(row1)
 
-        // Row 2 (1:1 复刻图2): 文首 | ← | 长按滑控 | → | 复制
+        // Row 2: 词← | ← | 选择 | → | 复制
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
-            isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
-            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
-            refreshCursorPreview()
-        }
+        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
+
         val leftBtn = makeCompactCursorBtn("←", 16f, false, onClick = null)
         attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
 
-        cursorGestureTileBtn = makeCompactCursorBtn("长按滑控", 11f, false, onClick = null).apply {
-            typeface = Typeface.DEFAULT_BOLD
-            background = keyBg(currentTheme.keyNormalBg, currentTheme.accentBg, 6)
+        cursorSelectToggleBtn = makeCompactCursorBtn("选择", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            if (!isCursorSelectMode) {
+                isCursorSelectMode = true
+                CursorController.captureAnchor(currentInputConnection)
+            } else {
+                isCursorSelectMode = false
+                CursorController.collapseSelection(currentInputConnection)
+            }
+            updateCursorSelectBtnStyle()
+            refreshCursorPreview()
         }
-        attachFreeSlideTileTouch(cursorGestureTileBtn)
 
         val rightBtn = makeCompactCursorBtn("→", 16f, false, onClick = null)
         attachRepeatCursorTouch(rightBtn, CursorAction.RIGHT)
@@ -2284,26 +2277,23 @@ class PureInputMethodService : InputMethodService() {
             updateSelectAllCutBtnStyle()
             updateCursorSelectBtnStyle()
         }
-        cursorFuncBtns.addAll(listOf(homeBtn, safeCopyBtn))
+        cursorFuncBtns.addAll(listOf(wordLeftBtn, safeCopyBtn))
         cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
-        row2.addView(homeBtn)
+        row2.addView(wordLeftBtn)
         row2.addView(leftBtn)
-        row2.addView(cursorGestureTileBtn)
+        row2.addView(cursorSelectToggleBtn)
         row2.addView(rightBtn)
         row2.addView(safeCopyBtn)
         cursorEditOverlay.addView(row2)
 
-        // Row 3 (1:1 复刻图2): 文尾 | (空) | ↓ | (空) | 粘贴
+        // Row 3: 词→ | (空) | ↓ | (空) | 粘贴
         val row3 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
-            isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
-            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
-            refreshCursorPreview()
-        }
+        val wordRightBtn = makeCompactCursorBtn("词→", 12f, true, onClick = null)
+        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
+
         val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
         attachRepeatCursorTouch(downBtn, CursorAction.DOWN)
 
@@ -2315,16 +2305,16 @@ class PureInputMethodService : InputMethodService() {
             updateCursorSelectBtnStyle()
             performSafePasteLatest()
         }
-        cursorFuncBtns.addAll(listOf(endBtn, safePasteBtn))
+        cursorFuncBtns.addAll(listOf(wordRightBtn, safePasteBtn))
         cursorPrimaryBtns.add(downBtn)
-        row3.addView(endBtn)
+        row3.addView(wordRightBtn)
         row3.addView(makeGridSpacer())
         row3.addView(downBtn)
         row3.addView(makeGridSpacer())
         row3.addView(safePasteBtn)
         cursorEditOverlay.addView(row3)
 
-        // Row 4 (1:1 复刻图2): 返回 | 词← | (空) | 词→ | ⌫
+        // Row 4: 返回 | 文首 | (空) | 文尾 | ⌫
         val row4 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
@@ -2332,20 +2322,27 @@ class PureInputMethodService : InputMethodService() {
         cursorBackBtn = makeCompactCursorBtn("返回", 11.5f, true) {
             showBodyPanel(BodyPanel.QWERTY)
         }
-        val wordLeftBtn = makeCompactCursorBtn("词←", 12f, true, onClick = null)
-        attachRepeatCursorTouch(wordLeftBtn, CursorAction.WORD_LEFT)
-
-        val wordRightBtn = makeCompactCursorBtn("词→", 12f, true, onClick = null)
-        attachRepeatCursorTouch(wordRightBtn, CursorAction.WORD_RIGHT)
+        val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
+        val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
+            isSelectAllCutReady = false
+            updateSelectAllCutBtnStyle()
+            CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
+            refreshCursorPreview()
+        }
 
         cursorDelBtn = makeCompactCursorBtn("⌫", 15f, true, onClick = null)
         attachRepeatDeleteTouch(cursorDelBtn)
 
-        cursorFuncBtns.addAll(listOf(wordLeftBtn, wordRightBtn))
+        cursorFuncBtns.addAll(listOf(homeBtn, endBtn))
         row4.addView(cursorBackBtn)
-        row4.addView(wordLeftBtn)
+        row4.addView(homeBtn)
         row4.addView(makeGridSpacer())
-        row4.addView(wordRightBtn)
+        row4.addView(endBtn)
         row4.addView(cursorDelBtn)
         cursorEditOverlay.addView(row4)
     }
@@ -2918,7 +2915,6 @@ class PureInputMethodService : InputMethodService() {
 
     private fun exitEmojiSearchMode(showIdle: Boolean) {
         if (!isEmojiSearchMode) return
-        uiHandler.removeCallbacks(emojiSearchSettleClearRunnable)
         isEmojiSearchMode = false
         emojiSearchQuery.clear()
         emojiSearchTopZh = ""
@@ -2934,7 +2930,6 @@ class PureInputMethodService : InputMethodService() {
      * 随后输入任何新词都会直接开启新一轮搜索。
      */
     private fun clearEmojiSearchTextKeepResults() {
-        uiHandler.removeCallbacks(emojiSearchSettleClearRunnable)
         emojiSearchQuery.clear()
         emojiSearchTopZh = ""
         if (::emojiSearchQueryText.isInitialized) {
@@ -2947,7 +2942,6 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun updateEmojiSearchResultsAsync() {
-        uiHandler.removeCallbacks(emojiSearchSettleClearRunnable)
         val q = emojiSearchQuery.toString()
         auxExecutor.execute {
             val extraZh = if (q.isNotEmpty() && q.all { it in 'a'..'z' || it in 'A'..'Z' }) {
@@ -2971,10 +2965,6 @@ class PureInputMethodService : InputMethodService() {
                 emojiSearchTopZh = topZh
                 activeEmojiSearchResults = matches
                 renderEmojiSearchBarInPlace(q, matches)
-                // 搜索成功且停顿 1.1 秒后，自动清空原搜索文字只陈列表情，方便直接输入新词重搜
-                if (q.isNotEmpty() && matches.isNotEmpty()) {
-                    uiHandler.postDelayed(emojiSearchSettleClearRunnable, 1100L)
-                }
             }
         }
     }

@@ -322,7 +322,8 @@ class VoiceRecorder {
             idx += win
         }
         if (firstSpeech < 0 || lastSpeech <= firstSpeech) {
-            return if (samples.size >= SAMPLE_RATE / 2) samples.copyOf() else FloatArray(0)
+            // 未检测到有效人声能量时直接留空，避免把纯背景底噪放大送入模型诱发空句号“。”
+            return FloatArray(0)
         }
         val pad = (SAMPLE_RATE * 35) / 100 // 350ms 保护缓冲
         val start = maxOf(0, firstSpeech - pad)

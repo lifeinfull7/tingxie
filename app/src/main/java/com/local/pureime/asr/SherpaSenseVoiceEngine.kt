@@ -29,7 +29,8 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     private val tagRegex = Regex("<\\|[^|]+\\|>")
     private val cjkSpaceRegex = Regex("([\\u4e00-\\u9fff])\\s+([\\u4e00-\\u9fff])")
     private val dupPunctRegex = Regex("([，。！？；：,.!?;:])\\1+")
-    private val leadingPunctRegex = Regex("^[，。、；：,.!?;:\\s]+")
+    private val leadingPunctRegex = Regex("^[，。、；：！？,.!?;:…·\\s]+")
+    private val meaningfulCharRegex = Regex("[\\u4e00-\\u9fffA-Za-z0-9]")
 
     fun isModelBundled(): Boolean {
         return OfflineAssetExtractor.assetExists(context, "asr/model.int8.onnx") &&
@@ -261,6 +262,11 @@ class SherpaSenseVoiceEngine(private val context: Context) {
         text = dupPunctRegex.replace(text, "$1")
         text = leadingPunctRegex.replace(text, "").trim()
 
+        // 若未识别出任何有效汉字/字母/数字（例如只输出孤立句号“。”或标点），严格留空不输出
+        if (text.isEmpty() || !meaningfulCharRegex.containsMatchIn(text)) {
+            return ""
+        }
+
         // 简体模式下通过本地 OpenCC 消除偶发混出的繁体字
         if (toSimplifiedNormalizer != null && text.isNotEmpty()) {
             text = toSimplifiedNormalizer(text)
@@ -272,6 +278,9 @@ class SherpaSenseVoiceEngine(private val context: Context) {
             if (text.contains(from)) {
                 text = text.replace(from, to)
             }
+        }
+        if (text.isBlank() || !meaningfulCharRegex.containsMatchIn(text)) {
+            return ""
         }
         return text
     }
