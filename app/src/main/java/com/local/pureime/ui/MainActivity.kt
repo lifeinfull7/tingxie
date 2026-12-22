@@ -64,7 +64,7 @@ class MainActivity : Activity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "听写输入法 · 离线全功能版 v1.0.18"
+            text = "听写输入法 · 离线全功能版 v1.0.19"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.WHITE)
@@ -109,6 +109,29 @@ class MainActivity : Activity() {
             gravity = Gravity.TOP or Gravity.START
             background = cardBg("#1C2028")
             setPadding(dp(12), dp(10), dp(12), dp(10))
+        })
+        root.addView(EditText(this).apply {
+            hint = "文本测试框：立即弹出文本键盘"
+            setHintTextColor(Color.parseColor("#6B7280"))
+            setTextColor(Color.WHITE)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            background = cardBg("#1C2028")
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+            setOnClickListener {
+                requestFocus()
+                val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+            }
+            setOnFocusChangeListener { v, hasFocus ->
+                if (hasFocus) {
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showSoftInput(v, InputMethodManager.SHOW_IMPLICIT)
+                }
+            }
         })
         root.addView(EditText(this).apply {
             hint = "数字测试框：自动弹出九宫格数字键盘"
@@ -247,7 +270,7 @@ class MainActivity : Activity() {
 
         root.addView(sectionTitle("语音与纠错行为开关（默认关闭）"))
         autoStopCheck = CheckBox(this).apply {
-            text = "说话停顿 3.5 秒自动结束录音（建议保持关闭，防长句中途换气截断）"
+            text = "15 秒内无语音输入自动结束并识别（防长句中途换气截断）"
             isChecked = settings.voiceAutoStopOnSilence
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 13f
@@ -558,7 +581,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.17 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.18 一致，直接覆盖升级免卸载")
         }
     }
 

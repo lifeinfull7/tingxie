@@ -4749,7 +4749,7 @@ class PureInputMethodService : InputMethodService() {
             val old = CryptoStore.loadSettings(this)
             CryptoStore.saveSettings(this, old.copy(voiceAutoStopOnSilence = voiceAutoStopOnSilence))
             updateVoicePanelControls()
-            val tip = if (voiceAutoStopOnSilence) "已开：说完停顿3.5秒自动识别" else "已关：说再长也不中途打断，手动点识别"
+            val tip = if (voiceAutoStopOnSilence) "已开：15秒内无语音输入自动识别" else "已关：说再长也不中途打断，手动点识别"
             voicePanelStatusText.text = tip
             voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusWarnText))
         }

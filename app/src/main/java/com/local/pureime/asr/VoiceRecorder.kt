@@ -26,8 +26,7 @@ class VoiceRecorder {
         private const val MAX_SAMPLES = SAMPLE_RATE * MAX_SECONDS
         private const val SPEECH_RMS_THRESHOLD = 0.008f
         private const val TRIM_RMS_THRESHOLD = 0.0038f
-        private const val AUTO_STOP_SILENCE_MS = 3500L
-        private const val MIN_SPEECH_MS_BEFORE_AUTO_STOP = 900L
+        private const val AUTO_STOP_SILENCE_MS = 15000L
         private const val STARTUP_POP_DROP_SAMPLES = 400 // 25ms
         private const val SILENCE_PAD_SAMPLES = 4000     // 250ms
         private const val FADE_SAMPLES = 480             // 30ms
@@ -95,8 +94,6 @@ class VoiceRecorder {
         audioRecord = recorder
         workerThread = Thread({
             val chunk = ShortArray(1600) // 100ms
-            var hasHeardSpeech = false
-            var speechDurationMs = 0L
             var trailingSilenceMs = 0L
 
             try {
@@ -139,21 +136,15 @@ class VoiceRecorder {
                     val speaking = rms >= SPEECH_RMS_THRESHOLD
 
                     if (speaking) {
-                        hasHeardSpeech = true
-                        speechDurationMs += frameMs
                         trailingSilenceMs = 0L
-                    } else if (hasHeardSpeech) {
+                    } else {
                         trailingSilenceMs += frameMs
                     }
 
                     val sec = synchronized(lock) { sampleCount.toFloat() / SAMPLE_RATE }
                     onProgress(sec, level, speaking)
 
-                    if (autoStopOnSilence &&
-                        hasHeardSpeech &&
-                        speechDurationMs >= MIN_SPEECH_MS_BEFORE_AUTO_STOP &&
-                        trailingSilenceMs >= AUTO_STOP_SILENCE_MS
-                    ) {
+                    if (autoStopOnSilence && trailingSilenceMs >= AUTO_STOP_SILENCE_MS) {
                         onAutoSilenceStop()
                         break
                     }
