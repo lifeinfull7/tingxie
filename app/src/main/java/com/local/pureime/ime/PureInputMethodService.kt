@@ -58,7 +58,9 @@ import com.local.pureime.ui.KeyboardTheme
 import com.local.pureime.ui.MainActivity
 import com.local.pureime.ui.ToolbarCatalog
 import java.text.BreakIterator
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicLong
 
 class PureInputMethodService : InputMethodService() {
@@ -127,6 +129,23 @@ class PureInputMethodService : InputMethodService() {
     private val voiceExecutor = Executors.newSingleThreadExecutor()
     private val pinyinQueryGen = AtomicLong(0L)
     private val predictQueryGen = AtomicLong(0L)
+    @Volatile
+    private var isServiceDestroyed: Boolean = false
+
+    private fun safeExecute(executor: ExecutorService, block: () -> Unit) {
+        if (isServiceDestroyed || executor.isShutdown) return
+        try {
+            executor.execute {
+                if (isServiceDestroyed) return@execute
+                try {
+                    block()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+        } catch (_: Throwable) {
+        }
+    }
 
     private lateinit var pinyinEngine: PinyinEngine
     private lateinit var predictEngine: PredictEngine
@@ -143,14 +162,17 @@ class PureInputMethodService : InputMethodService() {
     // 系统剪贴板虚假读取保护监听器
     private var clipboardManager: ClipboardManager? = null
     private val systemClipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (decoyClipboardGuard) {
-            auxExecutor.execute {
-                val intercepted = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(applicationContext)
-                if (intercepted) {
-                    uiHandler.post {
-                        if (activePanel == BodyPanel.CLIPBOARD) {
-                            renderClipboardVaultList()
-                        }
+        if (isServiceDestroyed || !decoyClipboardGuard || isSensitiveLocked || isPasswordLocked) return@OnPrimaryClipChangedListener
+        safeExecute(auxExecutor) {
+            if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+            val intercepted = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
+                applicationContext,
+                skipCapture = isSensitiveLocked || isPasswordLocked
+            )
+            if (intercepted) {
+                uiHandler.post {
+                    if (!isServiceDestroyed && activePanel == BodyPanel.CLIPBOARD) {
+                        renderClipboardVaultList()
                     }
                 }
             }
@@ -390,7 +412,9 @@ class PureInputMethodService : InputMethodService() {
     private var wasForcedAsciiByPassword = false
     private var shiftState = ShiftState.LOWER
     private var lastShiftTapTime = 0L
+    @Volatile
     private var isSensitiveLocked = false
+    @Volatile
     private var isPasswordLocked = false
     private var sensitiveReason = ""
     private var isTranscribing = false
@@ -438,7 +462,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private val idleReleaseRunnable = Runnable {
-        voiceExecutor.execute {
+        safeExecute(voiceExecutor) {
             if (!voiceRecorder.isActive() && !isTranscribing) {
                 asrEngine.release()
             }
@@ -534,9 +558,9 @@ class PureInputMethodService : InputMethodService() {
         } catch (_: Exception) {
         }
 
-        pinyinExecutor.execute { pinyinEngine.ensureOpen() }
-        predictExecutor.execute { predictEngine.ensureOpen() }
-        auxExecutor.execute {
+        safeExecute(pinyinExecutor) { pinyinEngine.ensureOpen() }
+        safeExecute(predictExecutor) { predictEngine.ensureOpen() }
+        safeExecute(auxExecutor) {
             emojiEngine.ensureLoaded()
             translator.ensureOpen()
             if (isTraditionalInput) {
@@ -694,7 +718,7 @@ class PureInputMethodService : InputMethodService() {
         decoyClipboardGuard = settings.decoyClipboardGuard
         isTraditionalInput = settings.traditionalInput
         if (isTraditionalInput) {
-            auxExecutor.execute { translator.preloadOpenCc(toTraditional = true) }
+            safeExecute(auxExecutor) { translator.preloadOpenCc(toTraditional = true) }
         }
         val desiredTheme = KeyboardTheme.byId(settings.themeId)
         val desiredToolbar = ToolbarCatalog.sanitize(settings.toolbarIds)
@@ -706,12 +730,17 @@ class PureInputMethodService : InputMethodService() {
             applyThemeInPlace(desiredTheme)
         }
 
-        if (decoyClipboardGuard) {
-            auxExecutor.execute {
-                val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(applicationContext)
+        val preEval = SensitiveDetector.evaluate(info, CryptoStore.loadBlacklist(this))
+        if (decoyClipboardGuard && !preEval.isSensitive && !preEval.isPassword && !isSensitiveLocked && !isPasswordLocked) {
+            safeExecute(auxExecutor) {
+                if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+                val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
+                    applicationContext,
+                    skipCapture = isSensitiveLocked || isPasswordLocked
+                )
                 if (caught) {
                     uiHandler.post {
-                        if (activePanel == BodyPanel.CLIPBOARD) renderClipboardVaultList()
+                        if (!isServiceDestroyed && activePanel == BodyPanel.CLIPBOARD) renderClipboardVaultList()
                     }
                 }
             }
@@ -764,8 +793,8 @@ class PureInputMethodService : InputMethodService() {
             showBodyPanel(if (isNumberField) BodyPanel.NUMPAD else BodyPanel.QWERTY)
             showIdleStatusView()
             if (!isSensitiveLocked && !isNumberField) {
-                pinyinExecutor.execute { pinyinEngine.reloadUserFreq() }
-                predictExecutor.execute { predictEngine.reloadUserData() }
+                safeExecute(pinyinExecutor) { pinyinEngine.reloadUserFreq() }
+                safeExecute(predictExecutor) { predictEngine.reloadUserData() }
             }
         }
         updateKeyboardVisuals()
@@ -821,12 +850,13 @@ class PureInputMethodService : InputMethodService() {
         CursorController.resetAnchor()
         showBodyPanel(BodyPanel.QWERTY)
         showIdleStatusView()
-        pinyinExecutor.execute { CryptoStore.flushPendingLearning(applicationContext) }
+        safeExecute(pinyinExecutor) { CryptoStore.flushPendingLearning(applicationContext) }
         uiHandler.removeCallbacks(idleReleaseRunnable)
         uiHandler.postDelayed(idleReleaseRunnable, 180_000L)
     }
 
     override fun onDestroy() {
+        isServiceDestroyed = true
         try {
             clipboardManager?.removePrimaryClipChangedListener(systemClipListener)
         } catch (_: Exception) {
@@ -835,17 +865,38 @@ class PureInputMethodService : InputMethodService() {
         stopCursorRepeat()
         voiceRecorder.cancelAndWipe()
         uiHandler.removeCallbacksAndMessages(null)
-        pinyinExecutor.execute {
+
+        fun enqueueCloseAndShutdown(exec: ExecutorService, closeBlock: () -> Unit) {
+            try {
+                if (!exec.isShutdown) {
+                    exec.execute {
+                        try {
+                            closeBlock()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                try {
+                    closeBlock()
+                } catch (_: Throwable) {
+                }
+            } finally {
+                try {
+                    exec.shutdown()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        enqueueCloseAndShutdown(pinyinExecutor) {
             CryptoStore.flushPendingLearning(applicationContext)
             pinyinEngine.close()
         }
-        predictExecutor.execute { predictEngine.close() }
-        auxExecutor.execute { translator.close() }
-        voiceExecutor.execute { asrEngine.release() }
-        pinyinExecutor.shutdown()
-        predictExecutor.shutdown()
-        auxExecutor.shutdown()
-        voiceExecutor.shutdown()
+        enqueueCloseAndShutdown(predictExecutor) { predictEngine.close() }
+        enqueueCloseAndShutdown(auxExecutor) { translator.close() }
+        enqueueCloseAndShutdown(voiceExecutor) { asrEngine.release() }
+
         cachedPhrases = emptyList()
         cachedVaultClips = emptyList()
         super.onDestroy()
@@ -1038,7 +1089,7 @@ class PureInputMethodService : InputMethodService() {
         val cur = CryptoStore.loadSettings(this)
         CryptoStore.saveSettings(this, cur.copy(traditionalInput = isTraditionalInput))
         if (isTraditionalInput) {
-            auxExecutor.execute { translator.preloadOpenCc(toTraditional = true) }
+            safeExecute(auxExecutor) { translator.preloadOpenCc(toTraditional = true) }
         }
         refreshMoreToolsGridVisuals()
         updateToolbarIconTints()
@@ -1063,6 +1114,9 @@ class PureInputMethodService : InputMethodService() {
 
         fun styleIcon(btn: ImageButton, isActive: Boolean, customColor: Int? = null, alphaVal: Float = 1f) {
             val tint = customColor ?: if (isActive) activeTint else normalTint
+            val desiredTag = "${t.id}:$isActive:$tint:$alphaVal"
+            if (btn.tag == desiredTag) return
+            btn.tag = desiredTag
             btn.setColorFilter(tint, PorterDuff.Mode.SRC_IN)
             btn.alpha = alphaVal
             btn.background = keyBg(
@@ -1673,7 +1727,7 @@ class PureInputMethodService : InputMethodService() {
             ""
         }
 
-        pinyinExecutor.execute {
+        safeExecute(pinyinExecutor) {
             val hints = pinyinEngine.generateSyllableHints(rawPy, 10)
             val scorer: ((String, String) -> Int)? = if (!isSensitiveLocked) {
                 { prev, cand -> predictEngine.scoreTransition(prev, cand) }
@@ -2185,7 +2239,8 @@ class PureInputMethodService : InputMethodService() {
         for (i in 0 until CANDIDATE_POOL_SIZE) {
             val idx = i
             val chip = TextView(this).apply {
-                textSize = 14f
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
+                includeFontPadding = false
                 gravity = Gravity.CENTER
                 setTextColor(Color.parseColor(currentTheme.candidateNormalText))
                 background = keyBg(currentTheme.candidateNormalBg, currentTheme.candidatePressedBg, 8)
@@ -2212,7 +2267,7 @@ class PureInputMethodService : InputMethodService() {
         for (i in 0 until PREDICTION_POOL_SIZE) {
             val idx = i
             val chip = TextView(this).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14f)
                 includeFontPadding = false
                 gravity = Gravity.CENTER
                 setTextColor(Color.parseColor(currentTheme.candidateNormalText))
@@ -2243,15 +2298,15 @@ class PureInputMethodService : InputMethodService() {
         if (!isSensitiveLocked) {
             val cleanLearn = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.')
             if (cleanLearn.isNotEmpty()) {
-                pinyinExecutor.execute {
+                safeExecute(pinyinExecutor) {
                     CryptoStore.recordUserWord(applicationContext, cleanLearn)
                     pinyinEngine.reloadUserFreq()
                 }
             }
             if (!prev.isNullOrEmpty() && rawWord != prev) {
-                predictExecutor.execute {
+                safeExecute(predictExecutor) {
                     CryptoStore.recordUserBigram(applicationContext, prev, rawWord)
-                    predictEngine.reloadUserData()
+                    predictEngine.recordLearnedBigramInMemory(prev, rawWord)
                 }
             }
         }
@@ -2299,15 +2354,15 @@ class PureInputMethodService : InputMethodService() {
                 if (!isSensitiveLocked) {
                     val cleanLearn = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.')
                     if (cleanLearn.isNotEmpty()) {
-                        pinyinExecutor.execute {
+                        safeExecute(pinyinExecutor) {
                             CryptoStore.recordUserWord(applicationContext, cleanLearn)
                             pinyinEngine.reloadUserFreq()
                         }
                     }
                     if (!prev.isNullOrEmpty() && rawWord != prev) {
-                        predictExecutor.execute {
+                        safeExecute(predictExecutor) {
                             CryptoStore.recordUserBigram(applicationContext, prev, rawWord)
-                            predictEngine.reloadUserData()
+                            predictEngine.recordLearnedBigramInMemory(prev, rawWord)
                         }
                     }
                 }
@@ -2459,8 +2514,8 @@ class PureInputMethodService : InputMethodService() {
      * 只有点击工具栏/工具箱里的“剪贴板”才弹出总剪贴板历史。
      */
     private fun performSafePasteLatest() {
-        if (decoyClipboardGuard) {
-            EncryptedClipboardManager.interceptSystemClipboardIfNeeded(this)
+        if (decoyClipboardGuard && !isSensitiveLocked && !isPasswordLocked) {
+            EncryptedClipboardManager.interceptSystemClipboardIfNeeded(this, skipCapture = false)
         }
         val latest = EncryptedClipboardManager.loadLatest(this)
         if (latest == null || latest.text.isEmpty()) {
@@ -3169,7 +3224,7 @@ class PureInputMethodService : InputMethodService() {
         refreshEmojiTabHighlights()
         refreshEmojiBottomModeButtons()
 
-        auxExecutor.execute {
+        safeExecute(auxExecutor) {
             val rows = ArrayList<EmojiListRow>()
             val allList = emojiEngine.getAll().map { it.emoji }
             val totalCount = allList.size
@@ -3202,7 +3257,7 @@ class PureInputMethodService : InputMethodService() {
     private fun commitEmojiAndRecord(emoji: String) {
         currentInputConnection?.commitText(emoji, 1)
         if (!isSensitiveLocked) {
-            auxExecutor.execute {
+            safeExecute(auxExecutor) {
                 CryptoStore.recordRecentEmoji(applicationContext, emoji)
             }
         }
@@ -3247,7 +3302,7 @@ class PureInputMethodService : InputMethodService() {
 
     private fun updateEmojiSearchResultsAsync() {
         val q = emojiSearchQuery.toString()
-        auxExecutor.execute {
+        safeExecute(auxExecutor) {
             val extraZh = if (q.isNotEmpty() && q.all { it in 'a'..'z' || it in 'A'..'Z' }) {
                 pinyinEngine.query(q, 6).map { it.text }
             } else {
@@ -3678,7 +3733,7 @@ class PureInputMethodService : InputMethodService() {
         transSourcePreview.text = "原文($dirLabel)：$src"
         transResultPreview.text = "离线翻译中..."
 
-        auxExecutor.execute {
+        safeExecute(auxExecutor) {
             val out = translator.translate(src, sl, dl)
             uiHandler.post {
                 transResultText = out
@@ -3857,6 +3912,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun performSafeCopyOrCut(isCut: Boolean, allowWholeFallback: Boolean = false) {
+        if (isPasswordLocked) return
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)?.toString().orEmpty()
         val captured: String
@@ -4079,13 +4135,17 @@ class PureInputMethodService : InputMethodService() {
         updateClipboardGuardBtn()
         val t = currentTheme
 
-        // 先立即渲染本地加密库首帧（零阻塞防闪动），同时后台异步检查系统板是否有外部新复制
-        if (decoyClipboardGuard) {
-            auxExecutor.execute {
-                val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(applicationContext)
+        // 先立即渲染本地加密库首帧（零阻塞防闪动），同时后台异步检查系统板是否有外部新复制（密码框/敏感态自动屏蔽）
+        if (decoyClipboardGuard && !isSensitiveLocked && !isPasswordLocked) {
+            safeExecute(auxExecutor) {
+                if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+                val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
+                    applicationContext,
+                    skipCapture = isSensitiveLocked || isPasswordLocked
+                )
                 if (caught) {
                     uiHandler.post {
-                        if (activePanel == BodyPanel.CLIPBOARD) renderClipboardVaultList()
+                        if (!isServiceDestroyed && activePanel == BodyPanel.CLIPBOARD) renderClipboardVaultList()
                     }
                 }
             }
@@ -4529,7 +4589,7 @@ class PureInputMethodService : InputMethodService() {
     private fun commitSymbolAndRecord(sym: String) {
         currentInputConnection?.commitText(sym, 1)
         if (!isSensitiveLocked) {
-            auxExecutor.execute {
+            safeExecute(auxExecutor) {
                 CryptoStore.recordRecentSymbol(applicationContext, sym)
             }
         }
@@ -5740,7 +5800,7 @@ class PureInputMethodService : InputMethodService() {
                 voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
             }
             if (!asrEngine.isLoaded()) {
-                voiceExecutor.execute {
+                safeExecute(voiceExecutor) {
                     asrEngine.ensureLoaded { msg ->
                         uiHandler.post {
                             if (!voiceRecorder.isActive() && isTranscribing) {
@@ -5766,7 +5826,7 @@ class PureInputMethodService : InputMethodService() {
             voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
         }
 
-        voiceExecutor.execute {
+        safeExecute(voiceExecutor) {
             val samples = voiceRecorder.stopAndTakeSamples()
             if (samples.isEmpty()) {
                 uiHandler.post {
@@ -5780,7 +5840,7 @@ class PureInputMethodService : InputMethodService() {
                         voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.idleHintText))
                     }
                 }
-                return@execute
+                return@safeExecute
             }
 
             val loadRes = asrEngine.ensureLoaded { msg ->
@@ -5803,7 +5863,7 @@ class PureInputMethodService : InputMethodService() {
                         voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
                     }
                 }
-                return@execute
+                return@safeExecute
             }
 
             val simplifiedNorm: ((String) -> String)? = if (!isTraditionalInput) {
@@ -5894,15 +5954,15 @@ class PureInputMethodService : InputMethodService() {
             ""
         }
 
-        pinyinExecutor.execute {
-            if (pinyinQueryGen.get() != gen) return@execute
+        safeExecute(pinyinExecutor) {
+            if (pinyinQueryGen.get() != gen) return@safeExecute
             val scorer: ((String, String) -> Int)? = if (!isSensitiveLocked) {
                 { prev, cand -> predictEngine.scoreTransition(prev, cand) }
             } else {
                 null
             }
             val list = pinyinEngine.query(py, CANDIDATE_POOL_SIZE, ctxBefore, scorer)
-            if (pinyinQueryGen.get() != gen) return@execute
+            if (pinyinQueryGen.get() != gen) return@safeExecute
             val err = pinyinEngine.lastError
             uiHandler.post {
                 if (pinyinQueryGen.get() != gen || composingPinyin.toString() != py) return@post
@@ -5918,7 +5978,38 @@ class PureInputMethodService : InputMethodService() {
 
     private fun renderPinyinCandidatesInPlace(list: List<PinyinCandidate>) {
         showingPinyinMode = true
-        // 打字时候选栏与工具栏列在一起（共用 topBarFrame 同一行），不占用上方独立行
+        // 1. 先就地刷新全部候选芯片文本与可见性，避免先显示旧内容再重排造成闪动
+        if (list.isEmpty()) {
+            val raw = composingPinyin.toString()
+            for (i in 0 until CANDIDATE_POOL_SIZE) {
+                val chip = candidatePool[i]
+                if (i == 0 && raw.isNotEmpty()) {
+                    if (chip.text.toString() != raw) chip.text = raw
+                    styleCandidateChip(chip, highlight = true)
+                    if (chip.visibility != View.VISIBLE) chip.visibility = View.VISIBLE
+                } else if (chip.visibility != View.GONE) {
+                    chip.visibility = View.GONE
+                }
+            }
+        } else {
+            val count = minOf(list.size, CANDIDATE_POOL_SIZE)
+            for (i in 0 until CANDIDATE_POOL_SIZE) {
+                val chip = candidatePool[i]
+                if (i < count) {
+                    val label = maybeConvertOutputText(list[i].text)
+                    if (chip.text.toString() != label) chip.text = label
+                    styleCandidateChip(chip, highlight = (i == 0))
+                    if (chip.visibility != View.VISIBLE) chip.visibility = View.VISIBLE
+                } else if (chip.visibility != View.GONE) {
+                    chip.visibility = View.GONE
+                }
+            }
+        }
+
+        // 2. 芯片就绪后一次性切换可见层并回滚起点
+        candidateExpandBtn.visibility = View.VISIBLE
+        val expLabel = if (activePanel == BodyPanel.PINYIN_EXPANDED) "∧" else "∨"
+        if (candidateExpandBtn.text.toString() != expLabel) candidateExpandBtn.text = expLabel
         predictionRowWrapper.visibility = View.GONE
         candDismissBtn.visibility = View.GONE
         if (!voiceRecorder.isActive() && !isTranscribing) {
@@ -5932,38 +6023,7 @@ class PureInputMethodService : InputMethodService() {
                 candidateRowWrapper.visibility = View.VISIBLE
             }
         }
-        candidateExpandBtn.visibility = View.VISIBLE
-        candidateExpandBtn.text = if (activePanel == BodyPanel.PINYIN_EXPANDED) "∧" else "∨"
-        candidateScroll.scrollTo(0, 0)
-
-        if (list.isEmpty()) {
-            val raw = composingPinyin.toString()
-            for (i in 0 until CANDIDATE_POOL_SIZE) {
-                val chip = candidatePool[i]
-                if (i == 0 && raw.isNotEmpty()) {
-                    chip.text = raw
-                    chip.textSize = 14f
-                    styleCandidateChip(chip, highlight = true)
-                    chip.visibility = View.VISIBLE
-                } else if (chip.visibility != View.GONE) {
-                    chip.visibility = View.GONE
-                }
-            }
-            return
-        }
-
-        val count = minOf(list.size, CANDIDATE_POOL_SIZE)
-        for (i in 0 until CANDIDATE_POOL_SIZE) {
-            val chip = candidatePool[i]
-            if (i < count) {
-                chip.text = maybeConvertOutputText(list[i].text)
-                chip.textSize = 14f
-                styleCandidateChip(chip, highlight = (i == 0))
-                if (chip.visibility != View.VISIBLE) chip.visibility = View.VISIBLE
-            } else if (chip.visibility != View.GONE) {
-                chip.visibility = View.GONE
-            }
-        }
+        if (candidateScroll.scrollX != 0) candidateScroll.scrollTo(0, 0)
     }
 
     private fun commitPinyinCandidate(cand: PinyinCandidate, fromExpandedPanel: Boolean) {
@@ -5978,49 +6038,26 @@ class PureInputMethodService : InputMethodService() {
             ""
         }
 
+        pinyinQueryGen.incrementAndGet()
         ic.commitText(outWord, 1)
-
-        if (!isSensitiveLocked) {
-            pinyinExecutor.execute {
-                CryptoStore.recordUserWord(applicationContext, rawWord)
-                pinyinEngine.reloadUserFreq()
-            }
-            if (!prevWord.isNullOrEmpty()) {
-                predictExecutor.execute {
-                    CryptoStore.recordUserBigram(applicationContext, prevWord, rawWord)
-                    predictEngine.reloadUserData()
-                }
-            }
-        }
 
         lastCommittedWord = rawWord
         val combinedAutoPhrase = sessionAutoPhraseRaw + rawWord
         val combinedSegCount = sessionAutoPhraseSegCount + 1
         composingPinyin.clear()
+
         if (remain.isNotEmpty()) {
             sessionCommittedPrefix = (sessionCommittedPrefix + outWord).takeLast(8)
             sessionAutoPhraseRaw = combinedAutoPhrase.takeLast(8)
             sessionAutoPhraseSegCount = combinedSegCount
             composingPinyin.append(remain)
             composingCursorPos = composingPinyin.length
+            // 先查剩余拼音候选，再排队记录词频，防止选词瞬间被后台学习/清缓存阻塞闪动
             updatePinyinCandidatesAsync()
             if (fromExpandedPanel || activePanel == BodyPanel.PINYIN_EXPANDED) {
                 refreshExpandedPinyinDataAsync()
             }
         } else {
-            // 若用户在一次连续拼音输入中逐段选词拼出了 2~6 字新词组，自动静默记入本地加密个人词库
-            if (!isSensitiveLocked && combinedSegCount >= 2 && combinedAutoPhrase.length in 2..6 &&
-                combinedAutoPhrase.all { it in '\u4e00'..'\u9fff' }
-            ) {
-                val learnedPhrase = combinedAutoPhrase
-                pinyinExecutor.execute {
-                    val tokens = pinyinEngine.inferPinyinTokens(learnedPhrase)
-                    if (tokens != null) {
-                        CryptoStore.learnAutoPhrase(applicationContext, learnedPhrase, tokens)
-                        pinyinEngine.reloadUserFreq()
-                    }
-                }
-            }
             sessionCommittedPrefix = ""
             sessionAutoPhraseRaw = ""
             sessionAutoPhraseSegCount = 0
@@ -6031,12 +6068,46 @@ class PureInputMethodService : InputMethodService() {
             if (activePanel == BodyPanel.PINYIN_EXPANDED) {
                 showBodyPanel(BodyPanel.QWERTY)
             }
-            refreshStatusBar()
-            refreshPredictionsAsync(rawWord)
+            // 先立即触发联想刷新（命中内存缓存可 0ms 同帧直出，彻底消除按空格时候选栏闪动）
+            val hostBefore = ic.getTextBeforeCursor(18, 0)?.toString().orEmpty()
+            val effectiveBefore = if (hostBefore.endsWith(outWord)) {
+                hostBefore
+            } else {
+                (hostBefore + outWord).takeLast(18)
+            }
+            refreshPredictionsAsync(rawWord, effectiveBefore)
+
+            // 自动造词放在联想之后异步入库
+            if (!isSensitiveLocked && combinedSegCount >= 2 && combinedAutoPhrase.length in 2..6 &&
+                combinedAutoPhrase.all { it in '\u4e00'..'\u9fff' }
+            ) {
+                val learnedPhrase = combinedAutoPhrase
+                safeExecute(pinyinExecutor) {
+                    val tokens = pinyinEngine.inferPinyinTokens(learnedPhrase)
+                    if (tokens != null) {
+                        CryptoStore.learnAutoPhrase(applicationContext, learnedPhrase, tokens)
+                        pinyinEngine.reloadUserFreq()
+                    }
+                }
+            }
+        }
+
+        // 后台词频与个人 Bigram 学习排在候选/联想之后，并使用增量更新不清空全局预测缓存
+        if (!isSensitiveLocked) {
+            safeExecute(pinyinExecutor) {
+                CryptoStore.recordUserWord(applicationContext, rawWord)
+                pinyinEngine.reloadUserFreq()
+            }
+            if (!prevWord.isNullOrEmpty()) {
+                safeExecute(predictExecutor) {
+                    CryptoStore.recordUserBigram(applicationContext, prevWord, rawWord)
+                    predictEngine.recordLearnedBigramInMemory(prevWord, rawWord)
+                }
+            }
         }
     }
 
-    private fun refreshPredictionsAsync(anchorWord: String?) {
+    private fun refreshPredictionsAsync(anchorWord: String?, precomputedBefore: String? = null) {
         if (!isChineseMode || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) {
             if (!isEmojiSearchMode) showIdleStatusView()
             return
@@ -6045,19 +6116,30 @@ class PureInputMethodService : InputMethodService() {
             showIdleStatusView()
             return
         }
-        val before = currentInputConnection?.getTextBeforeCursor(18, 0)?.toString().orEmpty()
+        val before = precomputedBefore ?: currentInputConnection?.getTextBeforeCursor(18, 0)?.toString().orEmpty()
         if (before.isEmpty()) {
             showIdleStatusView()
             return
         }
 
         val gen = predictQueryGen.incrementAndGet()
-        predictExecutor.execute {
-            if (predictQueryGen.get() != gen) return@execute
+        // 优先尝试纯内存缓存同帧渲染（<0.05ms），按空格选词上屏零延迟零闪动
+        val cachedPreds = predictEngine.getCachedPrediction(before, anchorWord, 45)
+        if (cachedPreds != null) {
+            if (cachedPreds.isEmpty()) {
+                showIdleStatusView()
+            } else {
+                renderPredictionsInPlace(cachedPreds)
+            }
+            return
+        }
+
+        safeExecute(predictExecutor) {
+            if (predictQueryGen.get() != gen) return@safeExecute
             val preds = predictEngine.predict(before, anchorWord, 45)
-            if (predictQueryGen.get() != gen) return@execute
+            if (predictQueryGen.get() != gen) return@safeExecute
             uiHandler.post {
-                if (predictQueryGen.get() != gen || !isChineseMode || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) return@post
+                if (isServiceDestroyed || predictQueryGen.get() != gen || !isChineseMode || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) return@post
                 if (preds.isEmpty()) {
                     showIdleStatusView()
                 } else {
@@ -6070,27 +6152,31 @@ class PureInputMethodService : InputMethodService() {
     private fun renderPredictionsInPlace(preds: List<String>) {
         showingPinyinMode = false
         activePredictionWords = preds
-        candidateRowWrapper.visibility = View.GONE
-        candidateExpandBtn.visibility = View.GONE
-        if (!voiceRecorder.isActive() && !isTranscribing) {
-            transientStatusRow.visibility = View.GONE
-            iconToolbar.visibility = View.GONE
-            predictionRowWrapper.visibility = View.VISIBLE
-        }
-        candDismissBtn.visibility = View.VISIBLE
-        predictionScroll.scrollTo(0, 0)
 
+        // 1. 先就地填充全部联想词芯片，防止先露出上一词旧联想再瞬间跳变产生闪动
         val count = minOf(preds.size, PREDICTION_POOL_SIZE)
         for (i in 0 until PREDICTION_POOL_SIZE) {
             val chip = predictionPool[i]
             if (i < count) {
-                chip.text = maybeConvertOutputText(preds[i])
+                val label = maybeConvertOutputText(preds[i])
+                if (chip.text.toString() != label) chip.text = label
                 styleCandidateChip(chip, highlight = false)
                 if (chip.visibility != View.VISIBLE) chip.visibility = View.VISIBLE
             } else if (chip.visibility != View.GONE) {
                 chip.visibility = View.GONE
             }
         }
+
+        // 2. 芯片就绪后一次性原子切换顶栏视图
+        candDismissBtn.visibility = View.VISIBLE
+        candidateExpandBtn.visibility = View.GONE
+        candidateRowWrapper.visibility = View.GONE
+        if (!voiceRecorder.isActive() && !isTranscribing) {
+            transientStatusRow.visibility = View.GONE
+            iconToolbar.visibility = View.GONE
+            predictionRowWrapper.visibility = View.VISIBLE
+        }
+        if (predictionScroll.scrollX != 0) predictionScroll.scrollTo(0, 0)
     }
 
     private fun showIdleStatusView() {
@@ -6245,6 +6331,7 @@ class PureInputMethodService : InputMethodService() {
                 commitPinyinCandidate(first, fromExpandedPanel = false)
             } else {
                 resetComposing(commitRaw = true)
+                showIdleStatusView()
             }
             return
         }

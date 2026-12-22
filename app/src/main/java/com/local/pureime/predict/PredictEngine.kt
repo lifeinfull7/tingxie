@@ -8,6 +8,9 @@ import com.local.pureime.security.CryptoStore
 
 class PredictEngine(private val context: Context) {
 
+    private val dbLock = Any()
+    @Volatile
+    private var closed: Boolean = false
     private var db: SQLiteDatabase? = null
     @Volatile
     private var hasTrigramsTable: Boolean = false
@@ -48,8 +51,14 @@ class PredictEngine(private val context: Context) {
         "现在", "今天", "明天", "一下", "一点", "真的", "正好", "已经", "马上", "一起"
     )
 
-    @Synchronized
     fun ensureOpen(): Boolean {
+        synchronized(dbLock) {
+            return ensureOpenLocked()
+        }
+    }
+
+    private fun ensureOpenLocked(): Boolean {
+        if (closed) return false
         if (db?.isOpen == true) return true
         return openInternal(forceReextract = false) || openInternal(forceReextract = true)
     }
@@ -95,21 +104,61 @@ class PredictEngine(private val context: Context) {
         }
     }
 
-    fun countPairs(): Int {
-        if (!ensureOpen()) return 0
-        val database = db ?: return 0
-        return try {
-            val b = database.rawQuery("SELECT COUNT(*) FROM bigrams", null).use {
-                if (it.moveToFirst()) it.getInt(0) else 0
+    /**
+     * 增量更新内存中的个人 Bigram（避免每次选词后全量清空 predictResultCache 导致按空格预测延迟与闪动）。
+     */
+    fun recordLearnedBigramInMemory(prev: String, next: String) {
+        if (prev.isEmpty() || next.isEmpty()) return
+        val updated = HashMap<String, Map<String, Int>>(userBigrams.size + 1)
+        updated.putAll(userBigrams)
+        val inner = HashMap<String, Int>(updated[prev] ?: emptyMap())
+        inner[next] = (inner[next] ?: 0) + 1
+        updated[prev] = inner
+        userBigrams = updated
+        synchronized(predictResultCache) {
+            val snapshot = predictResultCache.snapshot()
+            for (k in snapshot.keys) {
+                if (k.contains(prev)) {
+                    predictResultCache.remove(k)
+                }
             }
-            val t = if (hasTrigramsTable) {
-                database.rawQuery("SELECT COUNT(*) FROM trigrams", null).use {
+        }
+    }
+
+    /**
+     * 纯内存零阻塞缓存命中查询（供按空格选词上屏时同帧无缝切换联想栏，消除延迟闪动）。
+     */
+    fun getCachedPrediction(textBeforeCursor: String, lastCommittedWord: String?, limit: Int = 45): List<String>? {
+        val cleaned = extractTrailingCjk(textBeforeCursor)
+        val anchor = if (!lastCommittedWord.isNullOrEmpty() && isAllCjk(lastCommittedWord)) {
+            lastCommittedWord
+        } else {
+            cleaned
+        }
+        if (cleaned.isEmpty() && anchor.isEmpty()) return null
+        val cacheKey = "$cleaned|$anchor|$limit"
+        synchronized(predictResultCache) {
+            return predictResultCache.get(cacheKey)
+        }
+    }
+
+    fun countPairs(): Int {
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return 0
+            val database = db ?: return 0
+            return try {
+                val b = database.rawQuery("SELECT COUNT(*) FROM bigrams", null).use {
                     if (it.moveToFirst()) it.getInt(0) else 0
                 }
-            } else 0
-            b + t
-        } catch (_: Exception) {
-            0
+                val t = if (hasTrigramsTable) {
+                    database.rawQuery("SELECT COUNT(*) FROM trigrams", null).use {
+                        if (it.moveToFirst()) it.getInt(0) else 0
+                    }
+                } else 0
+                b + t
+            } catch (_: Exception) {
+                0
+            }
         }
     }
 
@@ -131,22 +180,26 @@ class PredictEngine(private val context: Context) {
     }
 
     private fun getOrLoadBigramMap(prev: String): Map<String, Int> {
+        if (closed) return emptyMap()
         synchronized(transitionCache) {
             transitionCache.get(prev)?.let { return it }
         }
-        if (!ensureOpen()) return emptyMap()
-        val database = db ?: return emptyMap()
         val map = HashMap<String, Int>(48)
-        try {
-            database.rawQuery(
-                "SELECT next, weight FROM bigrams WHERE prev = ? ORDER BY weight DESC LIMIT 45",
-                arrayOf(prev)
-            ).use { c ->
-                while (c.moveToNext()) {
-                    map[c.getString(0)] = c.getInt(1)
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return emptyMap()
+            val database = db ?: return emptyMap()
+            try {
+                database.rawQuery(
+                    "SELECT next, weight FROM bigrams WHERE prev = ? ORDER BY weight DESC LIMIT 45",
+                    arrayOf(prev)
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        map[c.getString(0)] = c.getInt(1)
+                    }
                 }
+            } catch (_: Exception) {
+                return emptyMap()
             }
-        } catch (_: Exception) {
         }
         synchronized(transitionCache) {
             transitionCache.put(prev, map)
@@ -208,44 +261,46 @@ class PredictEngine(private val context: Context) {
             }
         }
 
-        if (ensureOpen()) {
-            val database = db
-            if (database != null) {
-                // 3. 2 词 Trigram 上下文预测（优先匹配末尾 2+2、1+2、2+1、1+1 结构）
-                if (hasTrigramsTable && cleaned.length >= 2) {
-                    val triKeys = buildTrigramKeys(cleaned)
-                    for ((p2, p1) in triKeys) {
+        synchronized(dbLock) {
+            if (!closed && ensureOpenLocked()) {
+                val database = db
+                if (database != null) {
+                    // 3. 2 词 Trigram 上下文预测（优先匹配末尾 2+2、1+2、2+1、1+1 结构）
+                    if (hasTrigramsTable && cleaned.length >= 2) {
+                        val triKeys = buildTrigramKeys(cleaned)
+                        for ((p2, p1) in triKeys) {
+                            try {
+                                database.rawQuery(
+                                    "SELECT next, weight FROM trigrams WHERE prev2 = ? AND prev1 = ? ORDER BY weight DESC LIMIT 16",
+                                    arrayOf(p2, p1)
+                                ).use { c ->
+                                    while (c.moveToNext()) {
+                                        val nxt = c.getString(0)
+                                        val w = c.getLong(1)
+                                        addCand(nxt, 22_000_000L + w)
+                                    }
+                                }
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+
+                    // 4. 全中文离线 Bigram & 真实聊天自然续写（长前词优先于单字前词）
+                    for (k in queryKeys) {
+                        val lenBonus = k.length.toLong() * 2_500_000L
                         try {
                             database.rawQuery(
-                                "SELECT next, weight FROM trigrams WHERE prev2 = ? AND prev1 = ? ORDER BY weight DESC LIMIT 16",
-                                arrayOf(p2, p1)
+                                "SELECT next, weight FROM bigrams WHERE prev = ? ORDER BY weight DESC LIMIT ?",
+                                arrayOf(k, (limit + 8).toString())
                             ).use { c ->
                                 while (c.moveToNext()) {
                                     val nxt = c.getString(0)
                                     val w = c.getLong(1)
-                                    addCand(nxt, 22_000_000L + w)
+                                    addCand(nxt, 5_000_000L + lenBonus + w)
                                 }
                             }
                         } catch (_: Exception) {
                         }
-                    }
-                }
-
-                // 4. 全中文离线 Bigram & 真实聊天自然续写（长前词优先于单字前词）
-                for (k in queryKeys) {
-                    val lenBonus = k.length.toLong() * 2_500_000L
-                    try {
-                        database.rawQuery(
-                            "SELECT next, weight FROM bigrams WHERE prev = ? ORDER BY weight DESC LIMIT ?",
-                            arrayOf(k, (limit + 8).toString())
-                        ).use { c ->
-                            while (c.moveToNext()) {
-                                val nxt = c.getString(0)
-                                val w = c.getLong(1)
-                                addCand(nxt, 5_000_000L + lenBonus + w)
-                            }
-                        }
-                    } catch (_: Exception) {
                     }
                 }
             }
@@ -304,12 +359,14 @@ class PredictEngine(private val context: Context) {
 
     private fun isCjk(ch: Char): Boolean = ch in '\u4e00'..'\u9fff'
 
-    @Synchronized
     fun close() {
-        try {
-            db?.close()
-        } catch (_: Exception) {
+        closed = true
+        synchronized(dbLock) {
+            try {
+                db?.close()
+            } catch (_: Exception) {
+            }
+            db = null
         }
-        db = null
     }
 }

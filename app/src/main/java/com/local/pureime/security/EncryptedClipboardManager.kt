@@ -117,7 +117,16 @@ object EncryptedClipboardManager {
         return if (writeDecoyToSystem) writeDecoyToSystemClipboard(context) else ""
     }
 
-    fun interceptSystemClipboardIfNeeded(context: Context): Boolean {
+    /**
+     * 检查系统剪贴板条目是否带有 Android 敏感内容标记（如密码管理器 Bitwarden/KeePass、银行 App、系统密码复制）。
+     */
+    fun isSensitiveClip(clip: ClipData?): Boolean {
+        val extras = clip?.description?.extras ?: return false
+        return extras.getBoolean(EXTRA_IS_SENSITIVE, false)
+    }
+
+    fun interceptSystemClipboardIfNeeded(context: Context, skipCapture: Boolean = false): Boolean {
+        if (skipCapture) return false
         val settings = CryptoStore.loadSettings(context)
         if (!settings.decoyClipboardGuard) return false
         if (System.currentTimeMillis() - lastWriteTimestamp < 300L) return false
@@ -128,6 +137,10 @@ object EncryptedClipboardManager {
             if (!cm.hasPrimaryClip()) return false
             val clip = cm.primaryClip ?: return false
             if (clip.itemCount <= 0) return false
+            // 严格屏蔽带有系统 IS_SENSITIVE 标记的敏感剪贴内容（密码管理器/密码框等），绝不存入剪贴板历史
+            if (isSensitiveClip(clip)) {
+                return false
+            }
             val text = clip.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
             if (text.isBlank() || isKnownDecoy(context, text)) {
                 return false

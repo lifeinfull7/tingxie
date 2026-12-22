@@ -16,6 +16,9 @@ data class PinyinCandidate(
 
 class PinyinEngine(private val context: Context) {
 
+    private val dbLock = Any()
+    @Volatile
+    private var closed: Boolean = false
     private var db: SQLiteDatabase? = null
     @Volatile
     private var hasPySpacedColumn: Boolean = false
@@ -119,8 +122,14 @@ class PinyinEngine(private val context: Context) {
         )
     }
 
-    @Synchronized
     fun ensureOpen(): Boolean {
+        synchronized(dbLock) {
+            return ensureOpenLocked()
+        }
+    }
+
+    private fun ensureOpenLocked(): Boolean {
+        if (closed) return false
         if (db?.isOpen == true) return true
         return openInternal(forceReextract = false) || openInternal(forceReextract = true)
     }
@@ -172,14 +181,16 @@ class PinyinEngine(private val context: Context) {
     }
 
     fun countWords(): Int {
-        if (!ensureOpen()) return 0
-        val database = db ?: return 0
-        return try {
-            database.rawQuery("SELECT COUNT(*) FROM words", null).use { c ->
-                if (c.moveToFirst()) c.getInt(0) else 0
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return 0
+            val database = db ?: return 0
+            return try {
+                database.rawQuery("SELECT COUNT(*) FROM words", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+            } catch (_: Exception) {
+                0
             }
-        } catch (_: Exception) {
-            0
         }
     }
 
@@ -188,46 +199,49 @@ class PinyinEngine(private val context: Context) {
      */
     fun inferPinyinTokens(chineseWord: String): List<String>? {
         val w = chineseWord.trim()
-        if (w.isEmpty() || !ensureOpen()) return null
-        val database = db ?: return null
+        if (w.isEmpty()) return null
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return null
+            val database = db ?: return null
 
-        // 1. 优先整词精确反查（保留多音字正确读音）
-        if (hasPySpacedColumn) {
-            try {
-                database.rawQuery(
-                    "SELECT py_spaced FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
-                    arrayOf(w)
-                ).use { c ->
-                    if (c.moveToFirst()) {
-                        val parts = c.getString(0).split(' ').filter { it.isNotEmpty() }
-                        if (parts.size == w.length) return parts
-                    }
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        // 2. 逐字反查最高频读音
-        val tokens = ArrayList<String>(w.length)
-        for (ch in w) {
-            if (ch in '\u4e00'..'\u9fff') {
-                var py: String? = null
+            // 1. 优先整词精确反查（保留多音字正确读音）
+            if (hasPySpacedColumn) {
                 try {
                     database.rawQuery(
-                        "SELECT full_py FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
-                        arrayOf(ch.toString())
+                        "SELECT py_spaced FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
+                        arrayOf(w)
                     ).use { c ->
-                        if (c.moveToFirst()) py = c.getString(0)
+                        if (c.moveToFirst()) {
+                            val parts = c.getString(0).split(' ').filter { it.isNotEmpty() }
+                            if (parts.size == w.length) return parts
+                        }
                     }
                 } catch (_: Exception) {
                 }
-                val found = py ?: return null
-                tokens.add(found)
-            } else {
-                return null
             }
+
+            // 2. 逐字反查最高频读音
+            val tokens = ArrayList<String>(w.length)
+            for (ch in w) {
+                if (ch in '\u4e00'..'\u9fff') {
+                    var py: String? = null
+                    try {
+                        database.rawQuery(
+                            "SELECT full_py FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
+                            arrayOf(ch.toString())
+                        ).use { c ->
+                            if (c.moveToFirst()) py = c.getString(0)
+                        }
+                    } catch (_: Exception) {
+                    }
+                    val found = py ?: return null
+                    tokens.add(found)
+                } else {
+                    return null
+                }
+            }
+            return if (tokens.size == w.length) tokens else null
         }
-        return if (tokens.size == w.length) tokens else null
     }
 
     /**
@@ -695,14 +709,33 @@ class PinyinEngine(private val context: Context) {
         bigramScorer: ((prev: String, cand: String) -> Int)? = null
     ): List<PinyinCandidate> {
         val input = rawInput.lowercase().filter { it in 'a'..'z' }
-        if (input.isEmpty() || !ensureOpen()) return emptyList()
-        val database = db ?: return emptyList()
+        if (input.isEmpty() || closed) return emptyList()
 
         val ctxCjk = extractTrailingCjkContext(contextBefore)
         val cacheKey = "$input|$ctxCjk|$limit"
         synchronized(queryCache) {
             queryCache.get(cacheKey)?.let { return it }
         }
+
+        return synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return emptyList()
+            val database = db ?: return emptyList()
+            try {
+                queryLocked(database, input, limit, ctxCjk, cacheKey, bigramScorer)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+    }
+
+    private fun queryLocked(
+        database: SQLiteDatabase,
+        input: String,
+        limit: Int,
+        ctxCjk: String,
+        cacheKey: String,
+        bigramScorer: ((prev: String, cand: String) -> Int)?
+    ): List<PinyinCandidate> {
 
         val deepMode = limit > 60
         val exactLimit = if (deepMode) 140 else 45
@@ -1228,12 +1261,14 @@ class PinyinEngine(private val context: Context) {
         return prefix.substring(0, prefix.length - 1) + (last + 1)
     }
 
-    @Synchronized
     fun close() {
-        try {
-            db?.close()
-        } catch (_: Exception) {
+        closed = true
+        synchronized(dbLock) {
+            try {
+                db?.close()
+            } catch (_: Exception) {
+            }
+            db = null
         }
-        db = null
     }
 }
