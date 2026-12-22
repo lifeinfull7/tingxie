@@ -175,7 +175,7 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var candidateExpandBtn: Button
     private val candidatePool = ArrayList<TextView>(CANDIDATE_POOL_SIZE)
 
-    // 打完字后的下文联想栏（移入 topBarFrame 与工具栏同行，彻底消除选词后输入框上跳）
+    // 打完字后的下文联想栏（移入 topBarFrame 与工具栏同排切换，彻底消除选词后带动输入框上跳）
     private lateinit var predictionRowWrapper: LinearLayout
     private lateinit var predictionScroll: HorizontalScrollView
     private lateinit var predictionContainer: LinearLayout
@@ -591,7 +591,7 @@ class PureInputMethodService : InputMethodService() {
             )
         }
 
-        // 1. 透明顶槽（36dp 常驻占高：仅用于表情搜索框 / 展开面板顶部拼音条；打字候选与选后联想均在下方工具栏同行，零上跳）
+        // 1. 透明顶槽（仅用于表情搜索框 / 展开面板顶部拼音条；日常打字与选词联想全在工具栏同行，零上跳）
         buildIconToolbar()
         buildCandidateAndStatusBar()
         buildEmojiSearchResultBar()
@@ -1893,7 +1893,7 @@ class PureInputMethodService : InputMethodService() {
         candidateRowWrapper.addView(candidateScroll)
         candidateRowWrapper.addView(candidateExpandBtn)
 
-        // 层 2B：打完字后的上下文联想栏（与工具栏/状态栏列在同一行，点击右侧 ✕ 一键切回工具图标，永不顶起输入框）
+        // 层 2B：打完字后的上下文联想栏（移入 topBarFrame 与工具栏同排，点 ✕ 秒切回工具栏，绝不顶起屏幕）
         predictionRowWrapper = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1927,13 +1927,13 @@ class PureInputMethodService : InputMethodService() {
             elevation = 0f
             isAllCaps = false
             setTextColor(Color.parseColor(currentTheme.funcKeyText))
-            background = keyBg(currentTheme.funcKeyBg, currentTheme.funcKeyPressedBg, 6)
+            background = keyBg(currentTheme.rootBg, currentTheme.funcKeyBg, 6)
             minWidth = 0
             minimumWidth = 0
             setPadding(0, 0, 0, 0)
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(30)).apply {
-                setMargins(dp(3), 0, dp(2), 0)
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(30)).apply {
+                setMargins(dp(2), 0, dp(2), 0)
             }
             setOnClickListener {
                 showIdleStatusView()
@@ -4393,7 +4393,7 @@ class PureInputMethodService : InputMethodService() {
         }
         if (::candDismissBtn.isInitialized) {
             candDismissBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            candDismissBtn.background = keyBg(theme.funcKeyBg, theme.funcKeyPressedBg, 6)
+            candDismissBtn.background = keyBg(theme.rootBg, theme.funcKeyBg, 6)
         }
 
         if (::pinyinExpandedOverlay.isInitialized) {
@@ -4664,7 +4664,6 @@ class PureInputMethodService : InputMethodService() {
                         curSettings.copy(themeId = themeItem.id)
                     )
                     applyThemeInPlace(themeItem)
-                    KeyboardTheme.notifyThemeChanged(themeItem)
                     flashStatus("已切换皮肤：${themeItem.displayName}", currentTheme.statusNormalText)
                 }
             }

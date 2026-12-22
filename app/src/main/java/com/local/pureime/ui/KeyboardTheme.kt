@@ -295,17 +295,6 @@ data class KeyboardTheme(
             )
         )
 
-        @Volatile
-        private var themeChangedListener: ((KeyboardTheme) -> Unit)? = null
-
-        fun setThemeChangedListener(listener: ((KeyboardTheme) -> Unit)?) {
-            themeChangedListener = listener
-        }
-
-        fun notifyThemeChanged(theme: KeyboardTheme) {
-            themeChangedListener?.invoke(theme)
-        }
-
         fun byId(id: String?): KeyboardTheme {
             if (id.isNullOrEmpty()) return ALL[0]
             return ALL.firstOrNull { it.id == id } ?: ALL[0]
