@@ -22,6 +22,7 @@ import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -716,6 +717,7 @@ class PureInputMethodService : InputMethodService() {
         }
 
         if (restarting && ::keyboardRowsContainer.isInitialized) {
+            if (::enterBtn.isInitialized) enterBtn.text = resolveEnterKeyLabel()
             if (activePanel == BodyPanel.CURSOR_EDIT) refreshCursorPreview()
             return
         }
@@ -759,12 +761,10 @@ class PureInputMethodService : InputMethodService() {
                 wasForcedAsciiByPassword = false
             }
             showBodyPanel(if (isNumberField) BodyPanel.NUMPAD else BodyPanel.QWERTY)
-            if (isSensitiveLocked || isNumberField) {
-                showIdleStatusView()
-            } else {
+            showIdleStatusView()
+            if (!isSensitiveLocked && !isNumberField) {
                 pinyinExecutor.execute { pinyinEngine.reloadUserFreq() }
                 predictExecutor.execute { predictEngine.reloadUserData() }
-                refreshPredictionsAsync(null)
             }
         }
         updateKeyboardVisuals()
@@ -2225,8 +2225,14 @@ class PureInputMethodService : InputMethodService() {
                 }
             }
         }
+        val endsSentence = rawWord.endsWith("？") || rawWord.endsWith("?") ||
+            rawWord.endsWith("！") || rawWord.endsWith("!") || rawWord.endsWith("。")
         lastCommittedWord = rawWord.trimEnd('？', '?', '！', '!', '。', '，', ',', '.').ifEmpty { rawWord }
-        refreshPredictionsAsync(lastCommittedWord)
+        if (endsSentence) {
+            showIdleStatusView()
+        } else {
+            refreshPredictionsAsync(lastCommittedWord)
+        }
     }
 
     private fun onCandidateChipClicked(index: Int) {
@@ -4928,6 +4934,7 @@ class PureInputMethodService : InputMethodService() {
         spaceBtn.setTextColor(Color.parseColor(t.keyText))
         spaceBtn.background = keyBg(t.keyNormalBg, t.keyPressedBg, 6)
 
+        enterBtn.text = resolveEnterKeyLabel()
         enterBtn.setTextColor(Color.parseColor(t.accentText))
         enterBtn.background = keyBg(t.accentBg, t.accentPressedBg, 6)
     }
@@ -5225,11 +5232,7 @@ class PureInputMethodService : InputMethodService() {
                     showBodyPanel(BodyPanel.QWERTY)
                 }
                 refreshStatusBar()
-                if (refreshPredictAfter) {
-                    refreshPredictionsAsync(null)
-                } else {
-                    showIdleStatusView()
-                }
+                showIdleStatusView()
             } else {
                 updatePinyinCandidatesAsync()
                 if (activePanel == BodyPanel.PINYIN_EXPANDED) {
@@ -5254,8 +5257,8 @@ class PureInputMethodService : InputMethodService() {
         }
         lastCommittedWord = null
         sessionCommittedPrefix = ""
-        if (refreshPredictAfter && activePanel == BodyPanel.QWERTY) {
-            refreshPredictionsAsync(null)
+        if (activePanel == BodyPanel.QWERTY) {
+            showIdleStatusView()
         }
     }
 
@@ -5316,7 +5319,7 @@ class PureInputMethodService : InputMethodService() {
                     if (activePanel == BodyPanel.CURSOR_EDIT) {
                         refreshCursorPreview()
                     } else if (!isEmojiSearchMode && composingPinyin.isEmpty() && activePanel == BodyPanel.QWERTY) {
-                        refreshPredictionsAsync(null)
+                        showIdleStatusView()
                     }
                     true
                 }
@@ -5516,7 +5519,7 @@ class PureInputMethodService : InputMethodService() {
                                 voicePanelStatusText.text = "✓ 已上屏（${outText.length}字），可直接继续点下面说下一句"
                                 voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusNormalText))
                             } else {
-                                refreshPredictionsAsync(lastCommittedWord)
+                                showIdleStatusView()
                             }
                         }
                     } else {
@@ -5546,7 +5549,7 @@ class PureInputMethodService : InputMethodService() {
             pinyinQueryGen.incrementAndGet()
             activePinyinCandidates = emptyList()
             refreshStatusBar()
-            refreshPredictionsAsync(lastCommittedWord)
+            showIdleStatusView()
             return
         }
         val formattedForHost = pinyinEngine.segmentSyllables(py).joinToString("'")
@@ -5703,12 +5706,16 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun refreshPredictionsAsync(anchorWord: String?) {
-        if (isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) {
-            if (!isEmojiSearchMode && isSensitiveLocked) showIdleStatusView()
+        if (!isChineseMode || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) {
+            if (!isEmojiSearchMode) showIdleStatusView()
+            return
+        }
+        if (anchorWord.isNullOrEmpty()) {
+            showIdleStatusView()
             return
         }
         val before = currentInputConnection?.getTextBeforeCursor(18, 0)?.toString().orEmpty()
-        if (before.isEmpty() && anchorWord.isNullOrEmpty()) {
+        if (before.isEmpty()) {
             showIdleStatusView()
             return
         }
@@ -5719,7 +5726,7 @@ class PureInputMethodService : InputMethodService() {
             val preds = predictEngine.predict(before, anchorWord, 45)
             if (predictQueryGen.get() != gen) return@execute
             uiHandler.post {
-                if (predictQueryGen.get() != gen || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) return@post
+                if (predictQueryGen.get() != gen || !isChineseMode || isEmojiSearchMode || isSensitiveLocked || composingPinyin.isNotEmpty() || activePanel != BodyPanel.QWERTY) return@post
                 if (preds.isEmpty()) {
                     showIdleStatusView()
                 } else {
@@ -5756,6 +5763,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun showIdleStatusView() {
+        predictQueryGen.incrementAndGet()
         if (!::iconToolbar.isInitialized || isEmojiSearchMode) return
         showingPinyinMode = false
         activePinyinCandidates = emptyList()
@@ -5909,6 +5917,24 @@ class PureInputMethodService : InputMethodService() {
             return
         }
         ic.commitText(" ", 1)
+        lastCommittedWord = null
+        showIdleStatusView()
+    }
+
+    private fun resolveEnterKeyLabel(): String {
+        val info = currentInputEditorInfo ?: return "回车"
+        val imeOptions = info.imeOptions
+        val action = imeOptions and EditorInfo.IME_MASK_ACTION
+        val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        if (action == EditorInfo.IME_ACTION_SEARCH) return "搜索"
+        if (action == EditorInfo.IME_ACTION_GO) return "前往"
+        if (noEnterAction) return "回车"
+        return when (action) {
+            EditorInfo.IME_ACTION_SEND -> "发送"
+            EditorInfo.IME_ACTION_NEXT -> "下一项"
+            EditorInfo.IME_ACTION_DONE -> "完成"
+            else -> "回车"
+        }
     }
 
     private fun handleEnterKey() {
@@ -5923,14 +5949,43 @@ class PureInputMethodService : InputMethodService() {
             return
         }
         val info = currentInputEditorInfo
-        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
+        val imeOptions = info?.imeOptions ?: 0
+        val action = imeOptions and EditorInfo.IME_MASK_ACTION
+        val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
         val isMultiLine = ((info?.inputType ?: 0) and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
 
-        if (!isMultiLine &&
+        showIdleStatusView()
+
+        // 1. 宿主显式指定自定义 actionId 时直接触发
+        if (info != null && info.actionId != 0 && !noEnterAction) {
+            if (!ic.performEditorAction(info.actionId)) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+            }
+            return
+        }
+
+        // 2. 搜索 / 前往动作（如 Google Play 商店、浏览器地址栏、Compose 搜索框）：无视 multiLine 标记直接提交搜索
+        if (action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_GO) {
+            if (!ic.performEditorAction(action)) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+            }
+            return
+        }
+
+        // 3. 发送 / 完成 / 下一项 / 上一项：只要未声明 IME_FLAG_NO_ENTER_ACTION 即执行对应动作
+        if (!noEnterAction &&
             action != EditorInfo.IME_ACTION_NONE &&
             action != EditorInfo.IME_ACTION_UNSPECIFIED
         ) {
-            ic.performEditorAction(action)
+            if (!ic.performEditorAction(action)) {
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+            }
+            return
+        }
+
+        // 4. 单行输入框（含未声明 IME_ACTION 的搜索框）发送标准 KEYCODE_ENTER 触发搜索/确认；真正多行框才插入换行
+        if (!isMultiLine) {
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
         } else {
             ic.commitText("\n", 1)
         }

@@ -892,19 +892,24 @@ class PinyinEngine(private val context: Context) {
             putCandidate(phrase, input.length, bonus)
         }
 
-        // 3.5 简拼延伸长短语始终生效（例如输入 wsm 同时出 为什么呢/为什么这样，bzd 出 不知道啊/不知道怎么说）
+        // 3.5 简拼延伸长短语：严格排在精确简拼匹配 (3_200_000_000L) 之后！
+        // 避免输入 2 字母简拼 hc 时被 火车站/会出现/缓冲区 等 3~4 字延伸词盖过 好吃/火车 等 2 字精确词
         val upperBound = nextPrefix(input)
         if (input.length in 2..4 && upperBound != null) {
+            val extLimit = if (input.length == 2) 10 else 22
             database.rawQuery(
-                "SELECT word, freq FROM words WHERE initials >= ? AND initials < ? AND initials != ? ORDER BY freq DESC LIMIT 22",
+                "SELECT word, freq FROM words WHERE initials >= ? AND initials < ? AND initials != ? ORDER BY freq DESC LIMIT $extLimit",
                 arrayOf(input, upperBound, input)
             ).use { c ->
                 while (c.moveToNext()) {
                     val w = c.getString(0)
                     val f = c.getLong(1)
-                    // 高频常用延伸短语给高权重，确保紧跟在精确词后面方便一步选出
-                    val extBase = if (f >= 15000L) 3_350_000_000L else 2_100_000_000L
-                    putCandidate(w, input.length, extBase + f * 6L)
+                    val extBase = when {
+                        input.length == 2 -> 2_050_000_000L
+                        f >= 15000L -> 2_850_000_000L
+                        else -> 2_100_000_000L
+                    }
+                    putCandidate(w, input.length, extBase + f * 5L)
                 }
             }
         }
