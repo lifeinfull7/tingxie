@@ -580,11 +580,7 @@ class MainActivity : Activity() {
         for ((themeItem, btn) in themeSwatches) {
             val selected = themeItem.id == currentId
             btn.text = if (selected) "✓ ${themeItem.displayName}" else themeItem.displayName
-            val textColor = when (themeItem.id) {
-                "snow" -> "#0F172A"
-                "yellow" -> "#422006"
-                else -> "#FFFFFF"
-            }
+            val textColor = if (themeItem.id == "snow") "#0F172A" else "#FFFFFF"
             btn.setTextColor(Color.parseColor(textColor))
             btn.background = GradientDrawable().apply {
                 setColor(Color.parseColor(themeItem.swatchHex))

@@ -91,10 +91,6 @@ class PureInputMethodService : InputMethodService() {
         NONE, LEFT, RIGHT, UP, DOWN, WORD_LEFT, WORD_RIGHT
     }
 
-    private enum class GestureSlideAxis {
-        NONE, VERTICAL, HORIZONTAL
-    }
-
     private data class GridTileView(
         val id: String,
         val container: LinearLayout,
@@ -364,15 +360,15 @@ class PureInputMethodService : InputMethodService() {
     private val cursorFuncBtns = ArrayList<Button>()
     private lateinit var cursorBackBtn: Button
     private lateinit var cursorDelBtn: Button
-    private lateinit var cursorVertSlideBtn: Button
-    private lateinit var cursorHorizSlideBtn: Button
+    private lateinit var cursorGestureTileBtn: Button
+    private lateinit var cursorGestureHorizTileBtn: Button
     private lateinit var cursorGesturePadView: CursorGesturePadView
     private var isCursorSelectMode = false
     private var isSelectAllCutReady = false
     private var hasActiveTextSelection = false
     private var isGestureSlideActive = false
-    private var activeGestureAxis: GestureSlideAxis = GestureSlideAxis.NONE
-    private var pendingGestureAxis: GestureSlideAxis = GestureSlideAxis.NONE
+    private var gestureVerticalFirst = true
+    private var slideSecondaryUnlocked = false
     private var gestureDownRawX = 0f
     private var gestureDownRawY = 0f
     private var gestureLastRawX = 0f
@@ -380,9 +376,7 @@ class PureInputMethodService : InputMethodService() {
     private var gestureCarryX = 0f
     private var gestureCarryY = 0f
     private val gestureLongPressRunnable = Runnable {
-        if (pendingGestureAxis != GestureSlideAxis.NONE) {
-            activateCursorGesturePad(gestureDownRawX, gestureDownRawY, pendingGestureAxis)
-        }
+        activateCursorGesturePad(gestureDownRawX, gestureDownRawY)
     }
 
     // 7 色皮肤面板
@@ -2555,6 +2549,57 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
+    private fun performShareCurrentText() {
+        if (isPasswordLocked) {
+            flashStatus("密码框已禁止分享", currentTheme.statusDangerText)
+            return
+        }
+        val ic = currentInputConnection ?: return
+        var shareText = try {
+            ic.getSelectedText(0)?.toString().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        if (shareText.isEmpty()) {
+            val et = try {
+                ic.getExtractedText(ExtractedTextRequest(), 0)
+            } catch (_: Exception) {
+                null
+            }
+            val etText = et?.text?.toString().orEmpty()
+            val bounds = CursorController.resolveSelectionBounds(
+                etText.length,
+                et?.selectionStart ?: -1,
+                et?.selectionEnd ?: -1
+            )
+            shareText = when {
+                etText.isNotEmpty() && bounds != null -> etText.substring(bounds.first, bounds.second)
+                etText.isNotEmpty() -> etText
+                else -> {
+                    val before = try { ic.getTextBeforeCursor(2000, 0)?.toString().orEmpty() } catch (_: Exception) { "" }
+                    val after = try { ic.getTextAfterCursor(2000, 0)?.toString().orEmpty() } catch (_: Exception) { "" }
+                    before + after
+                }
+            }
+        }
+        if (shareText.isEmpty()) {
+            flashStatus("当前输入框暂无可分享的文字", currentTheme.statusWarnText)
+            return
+        }
+        try {
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, shareText)
+            }
+            val chooser = Intent.createChooser(sendIntent, "分享文本").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(chooser)
+        } catch (_: Exception) {
+            flashStatus("无法打开系统分享面板", currentTheme.statusDangerText)
+        }
+    }
+
     private fun buildCursorEditOverlay() {
         cursorEditOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -2581,19 +2626,19 @@ class PureInputMethodService : InputMethodService() {
         // 已移除顶部实时插入点预览条界面，所有光标定位与编辑功能完整保留
         // 4 行 × 5 列严格等宽等高布局：真四向十字方向键 (↑↓←→) 居中围绕等大的「长按滑控」
 
-        // Row 1: 长按上下滑控 | (空) | ↑ | (空) | 全选(按后自动变成剪切)
+        // Row 1: 长按上下左右滑控 | (空) | ↑ | (空) | 全选(按后自动变成剪切)
         val row1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        cursorVertSlideBtn = makeCompactCursorBtn("长按\n上下滑控", 10.5f, true, onClick = null).apply {
+        cursorGestureTileBtn = makeCompactCursorBtn("长按上下\n左右滑控", 10f, true, onClick = null).apply {
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 2
-            setLineSpacing(0f, 1.05f)
+            setLineSpacing(dp(1).toFloat(), 1.0f)
             background = keyBg(currentTheme.funcKeyBg, currentTheme.accentBg, 6)
         }
-        attachAxisSlideTileTouch(cursorVertSlideBtn, GestureSlideAxis.VERTICAL)
+        attachFreeSlideTileTouch(cursorGestureTileBtn, verticalFirst = true)
 
         val upBtn = makeCompactCursorBtn("↑", 16f, false, onClick = null)
         attachRepeatCursorTouch(upBtn, CursorAction.UP)
@@ -2621,26 +2666,26 @@ class PureInputMethodService : InputMethodService() {
             }
         }
         cursorPrimaryBtns.add(upBtn)
-        row1.addView(cursorVertSlideBtn)
+        row1.addView(cursorGestureTileBtn)
         row1.addView(makeGridSpacer())
         row1.addView(upBtn)
         row1.addView(makeGridSpacer())
         row1.addView(cursorSelectAllCutBtn)
         cursorEditOverlay.addView(row1)
 
-        // Row 2: 长按左右滑控 | ← | 选择 | → | 复制
+        // Row 2: 长按左右上下滑控 | ← | 选择 | → | 复制
         val row2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        cursorHorizSlideBtn = makeCompactCursorBtn("长按\n左右滑控", 10.5f, true, onClick = null).apply {
+        cursorGestureHorizTileBtn = makeCompactCursorBtn("长按左右\n上下滑控", 10f, true, onClick = null).apply {
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             maxLines = 2
-            setLineSpacing(0f, 1.05f)
+            setLineSpacing(dp(1).toFloat(), 1.0f)
             background = keyBg(currentTheme.funcKeyBg, currentTheme.accentBg, 6)
         }
-        attachAxisSlideTileTouch(cursorHorizSlideBtn, GestureSlideAxis.HORIZONTAL)
+        attachFreeSlideTileTouch(cursorGestureHorizTileBtn, verticalFirst = false)
 
         val leftBtn = makeCompactCursorBtn("←", 16f, false, onClick = null)
         attachRepeatCursorTouch(leftBtn, CursorAction.LEFT)
@@ -2677,7 +2722,7 @@ class PureInputMethodService : InputMethodService() {
         }
         cursorFuncBtns.add(safeCopyBtn)
         cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
-        row2.addView(cursorHorizSlideBtn)
+        row2.addView(cursorGestureHorizTileBtn)
         row2.addView(leftBtn)
         row2.addView(cursorSelectToggleBtn)
         row2.addView(rightBtn)
@@ -2690,7 +2735,7 @@ class PureInputMethodService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
         val shareBtn = makeCompactCursorBtn("分享", 11.5f, true) {
-            performShareCursorText()
+            performShareCurrentText()
         }
 
         val downBtn = makeCompactCursorBtn("↓", 16f, false, onClick = null)
@@ -2883,63 +2928,12 @@ class PureInputMethodService : InputMethodService() {
         }
     }
 
-    private fun performShareCursorText() {
-        if (isPasswordLocked) {
-            flashStatus("密码框已禁止分享", currentTheme.statusDangerText)
-            return
-        }
-        val ic = currentInputConnection ?: return
-        var shareText = try {
-            ic.getSelectedText(0)?.toString().orEmpty()
-        } catch (_: Exception) {
-            ""
-        }
-        if (shareText.isEmpty()) {
-            val et = try {
-                ic.getExtractedText(ExtractedTextRequest(), 0)
-            } catch (_: Exception) {
-                null
-            }
-            val etText = et?.text?.toString().orEmpty()
-            val bounds = CursorController.resolveSelectionBounds(
-                etText.length,
-                et?.selectionStart ?: -1,
-                et?.selectionEnd ?: -1
-            )
-            shareText = when {
-                etText.isNotEmpty() && bounds != null -> etText.substring(bounds.first, bounds.second)
-                etText.isNotEmpty() -> etText
-                else -> {
-                    val before = try { ic.getTextBeforeCursor(2000, 0)?.toString().orEmpty() } catch (_: Exception) { "" }
-                    val after = try { ic.getTextAfterCursor(2000, 0)?.toString().orEmpty() } catch (_: Exception) { "" }
-                    before + after
-                }
-            }
-        }
-        if (shareText.isEmpty()) {
-            flashStatus("当前无内容可分享", currentTheme.statusWarnText)
-            return
-        }
-        try {
-            val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, shareText)
-            }
-            val chooser = Intent.createChooser(sendIntent, "分享内容").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(chooser)
-        } catch (_: Exception) {
-            flashStatus("未找到可分享的应用", currentTheme.statusWarnText)
-        }
-    }
-
-    private fun activateCursorGesturePad(rawX: Float, rawY: Float, axis: GestureSlideAxis) {
+    private fun activateCursorGesturePad(rawX: Float, rawY: Float) {
         if (isGestureSlideActive || !::cursorGesturePadView.isInitialized) return
         isGestureSlideActive = true
-        activeGestureAxis = axis
         gestureLastRawX = rawX
         gestureLastRawY = rawY
+        slideSecondaryUnlocked = false
         gestureCarryX = 0f
         gestureCarryY = 0f
 
@@ -2948,12 +2942,6 @@ class PureInputMethodService : InputMethodService() {
         val localX = (rawX - loc[0]).coerceIn(0f, bodyStack.width.toFloat().coerceAtLeast(1f))
         val localY = (rawY - loc[1]).coerceIn(0f, bodyStack.height.toFloat().coerceAtLeast(1f))
 
-        val hint = when (axis) {
-            GestureSlideAxis.VERTICAL -> "上下滑控 · 上下滑动逐行移动光标 · 松手返回"
-            GestureSlideAxis.HORIZONTAL -> "左右滑控 · 左右滑动精准移动光标 · 松手返回"
-            GestureSlideAxis.NONE -> "滑控光标 · 滑动移动光标 · 松手返回"
-        }
-        cursorGesturePadView.updateHint(hint)
         cursorGesturePadView.visibility = View.VISIBLE
         cursorGesturePadView.bringToFront()
         cursorGesturePadView.startStroke(localX, localY)
@@ -2962,8 +2950,7 @@ class PureInputMethodService : InputMethodService() {
 
     private fun deactivateCursorGesturePad() {
         isGestureSlideActive = false
-        activeGestureAxis = GestureSlideAxis.NONE
-        pendingGestureAxis = GestureSlideAxis.NONE
+        slideSecondaryUnlocked = false
         gestureCarryX = 0f
         gestureCarryY = 0f
         if (::cursorGesturePadView.isInitialized) {
@@ -2985,21 +2972,31 @@ class PureInputMethodService : InputMethodService() {
     }
 
     /**
-     * 单轴专用长按滑控（上下滑控 / 左右滑控）：
-     * 锁定单一移动轴向，上下滑控绝不误触左右偏移，左右滑控绝不误跳上下行。
+     * 小图块长按触发全键盘手写式 2D 滑控：
+     * - verticalFirst = true（「长按上下左右滑控」）：上下优先响应、过滤横向轻微抖动；横向超过阈值后再平滑联动左右
+     * - verticalFirst = false（「长按左右上下滑控」）：左右优先响应、过滤纵向轻微抖动防误跳行；纵向超过阈值后再平滑联动上下
      */
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachAxisSlideTileTouch(tile: Button, axis: GestureSlideAxis) {
-        val stepX = maxOf(10f, dp(12).toFloat())
-        val stepY = maxOf(20f, dp(24).toFloat())
+    private fun attachFreeSlideTileTouch(tile: Button, verticalFirst: Boolean) {
+        val stepX = if (verticalFirst) maxOf(10f, dp(12).toFloat()) else maxOf(9f, dp(11).toFloat())
+        val stepY = if (verticalFirst) maxOf(16f, dp(18).toFloat()) else maxOf(20f, dp(24).toFloat())
+        val secondaryUnlockX = maxOf(18f, dp(22).toFloat())
+        val secondaryUnlockY = maxOf(24f, dp(28).toFloat())
         val dragTriggerDist = dp(6).toFloat()
         val stackLoc = IntArray(2)
+        val hintText = if (verticalFirst) {
+            "长按「长按上下左右滑控」不松手，上下优先兼顾左右滑动光标"
+        } else {
+            "长按「长按左右上下滑控」不松手，左右优先兼顾上下滑动光标"
+        }
 
         tile.setOnTouchListener { view, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     view.isPressed = true
                     uiHandler.removeCallbacks(gestureLongPressRunnable)
+                    gestureVerticalFirst = verticalFirst
+                    slideSecondaryUnlocked = false
                     gestureDownRawX = event.rawX
                     gestureDownRawY = event.rawY
                     gestureLastRawX = event.rawX
@@ -3007,8 +3004,7 @@ class PureInputMethodService : InputMethodService() {
                     gestureCarryX = 0f
                     gestureCarryY = 0f
                     isGestureSlideActive = false
-                    pendingGestureAxis = axis
-                    // 长按 160ms 自动进入对应轴向滑控画布
+                    // 长按 160ms 自动进入全键盘 2D 滑控模式
                     uiHandler.postDelayed(gestureLongPressRunnable, 160L)
                     true
                 }
@@ -3020,10 +3016,13 @@ class PureInputMethodService : InputMethodService() {
                         )
                         if (moved >= dragTriggerDist) {
                             uiHandler.removeCallbacks(gestureLongPressRunnable)
-                            activateCursorGesturePad(event.rawX, event.rawY, axis)
-                            // 保留触发前的初始轻微位移，避免前 6dp 移动量被吞掉导致微移选不中字
-                            gestureCarryX = if (axis == GestureSlideAxis.HORIZONTAL) event.rawX - gestureDownRawX else 0f
-                            gestureCarryY = if (axis == GestureSlideAxis.VERTICAL) event.rawY - gestureDownRawY else 0f
+                            gestureVerticalFirst = verticalFirst
+                            activateCursorGesturePad(event.rawX, event.rawY)
+                            // 保留触发前的初始轻微位移，并同步更新 lastRaw 避免同一帧重复叠加
+                            gestureCarryX = event.rawX - gestureDownRawX
+                            gestureCarryY = event.rawY - gestureDownRawY
+                            gestureLastRawX = event.rawX
+                            gestureLastRawY = event.rawY
                         }
                     }
                     if (isGestureSlideActive) {
@@ -3037,20 +3036,15 @@ class PureInputMethodService : InputMethodService() {
                         val localY = (event.rawY - stackLoc[1]).coerceIn(0f, bodyStack.height.toFloat().coerceAtLeast(1f))
                         cursorGesturePadView.moveStroke(localX, localY)
 
+                        gestureCarryX += dx
+                        gestureCarryY += dy
+
                         var movedCursor = false
-                        var movedHoriz = false
-                        if (activeGestureAxis == GestureSlideAxis.HORIZONTAL) {
-                            gestureCarryX += dx
-                            val stepsX = (gestureCarryX / stepX).toInt()
-                            if (stepsX != 0) {
-                                gestureCarryX -= stepsX * stepX
-                                CursorController.moveHorizontal(currentInputConnection, stepsX, isCursorSelectMode)
-                                movedCursor = true
-                                movedHoriz = true
-                            }
-                        } else if (activeGestureAxis == GestureSlideAxis.VERTICAL) {
-                            gestureCarryY += dy
-                            val stepsY = (gestureCarryY / stepY).toInt()
+                        var stepsX = 0
+                        var stepsY = 0
+
+                        if (gestureVerticalFirst) {
+                            stepsY = (gestureCarryY / stepY).toInt()
                             if (stepsY != 0) {
                                 gestureCarryY -= stepsY * stepY
                                 val down = stepsY > 0
@@ -3059,13 +3053,59 @@ class PureInputMethodService : InputMethodService() {
                                     CursorController.moveVertical(currentInputConnection, down = down, selectMode = isCursorSelectMode)
                                 }
                                 movedCursor = true
+                                if (kotlin.math.abs(dx) < kotlin.math.abs(dy) * 0.4f) {
+                                    slideSecondaryUnlocked = false
+                                    gestureCarryX *= 0.25f
+                                } else if (!slideSecondaryUnlocked && kotlin.math.abs(dx) < kotlin.math.abs(dy)) {
+                                    gestureCarryX *= 0.25f
+                                }
+                            }
+                            if (!slideSecondaryUnlocked && kotlin.math.abs(gestureCarryX) >= secondaryUnlockX) {
+                                slideSecondaryUnlocked = true
+                            }
+                            if (slideSecondaryUnlocked) {
+                                stepsX = (gestureCarryX / stepX).toInt()
+                                if (stepsX != 0) {
+                                    gestureCarryX -= stepsX * stepX
+                                    CursorController.moveHorizontal(currentInputConnection, stepsX, isCursorSelectMode)
+                                    movedCursor = true
+                                }
+                            }
+                        } else {
+                            stepsX = (gestureCarryX / stepX).toInt()
+                            if (stepsX != 0) {
+                                gestureCarryX -= stepsX * stepX
+                                CursorController.moveHorizontal(currentInputConnection, stepsX, isCursorSelectMode)
+                                movedCursor = true
+                                if (kotlin.math.abs(dy) < kotlin.math.abs(dx) * 0.4f) {
+                                    slideSecondaryUnlocked = false
+                                    gestureCarryY *= 0.25f
+                                } else if (!slideSecondaryUnlocked && kotlin.math.abs(dy) < kotlin.math.abs(dx)) {
+                                    gestureCarryY *= 0.25f
+                                }
+                            }
+                            if (!slideSecondaryUnlocked && kotlin.math.abs(gestureCarryY) >= secondaryUnlockY) {
+                                slideSecondaryUnlocked = true
+                            }
+                            if (slideSecondaryUnlocked) {
+                                stepsY = (gestureCarryY / stepY).toInt()
+                                if (stepsY != 0) {
+                                    gestureCarryY -= stepsY * stepY
+                                    val down = stepsY > 0
+                                    val countY = kotlin.math.abs(stepsY)
+                                    for (i in 0 until countY) {
+                                        CursorController.moveVertical(currentInputConnection, down = down, selectMode = isCursorSelectMode)
+                                    }
+                                    movedCursor = true
+                                }
                             }
                         }
+
                         if (movedCursor) {
                             if (isSelectAllCutReady) isSelectAllCutReady = false
                             if (!isCursorSelectMode) {
                                 hasActiveTextSelection = false
-                            } else if (movedHoriz) {
+                            } else if (stepsX != 0) {
                                 hasActiveTextSelection = CursorController.hasPendingSelection()
                             }
                             updateSelectAllCutBtnStyle()
@@ -3082,12 +3122,7 @@ class PureInputMethodService : InputMethodService() {
                     if (wasActive) {
                         refreshCursorPreview()
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        val tip = if (axis == GestureSlideAxis.VERTICAL) {
-                            "长按「长按上下滑控」不松手，上下滑动控制光标"
-                        } else {
-                            "长按「长按左右滑控」不松手，左右滑动控制光标"
-                        }
-                        flashStatus(tip, currentTheme.statusPinyinText)
+                        flashStatus(hintText, currentTheme.statusPinyinText)
                     }
                     true
                 }
@@ -5030,10 +5065,10 @@ class PureInputMethodService : InputMethodService() {
             cursorDelBtn.background = keyBg(theme.funcKeyBg, "#991B1B", 6)
             cursorBackBtn.setTextColor(Color.parseColor(theme.accentText))
             cursorBackBtn.background = keyBg(theme.secondaryAccentBg, theme.secondaryAccentPressedBg, 6)
-            cursorVertSlideBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            cursorVertSlideBtn.background = keyBg(theme.funcKeyBg, theme.accentBg, 6)
-            cursorHorizSlideBtn.setTextColor(Color.parseColor(theme.funcKeyText))
-            cursorHorizSlideBtn.background = keyBg(theme.funcKeyBg, theme.accentBg, 6)
+            cursorGestureTileBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            cursorGestureTileBtn.background = keyBg(theme.funcKeyBg, theme.accentBg, 6)
+            cursorGestureHorizTileBtn.setTextColor(Color.parseColor(theme.funcKeyText))
+            cursorGestureHorizTileBtn.background = keyBg(theme.funcKeyBg, theme.accentBg, 6)
             if (::cursorGesturePadView.isInitialized) {
                 cursorGesturePadView.applyColors(
                     isLight = theme.isLight,
@@ -5160,11 +5195,7 @@ class PureInputMethodService : InputMethodService() {
         for ((themeItem, btn) in skinOptionButtons) {
             val selected = themeItem.id == currentTheme.id
             btn.text = if (selected) "✓ ${themeItem.displayName}" else themeItem.displayName
-            val textColor = when (themeItem.id) {
-                "snow" -> "#0F172A"
-                "yellow" -> "#422006"
-                else -> "#FFFFFF"
-            }
+            val textColor = if (themeItem.id == "snow") "#0F172A" else "#FFFFFF"
             btn.setTextColor(Color.parseColor(textColor))
             btn.background = GradientDrawable().apply {
                 setColor(Color.parseColor(themeItem.swatchHex))
