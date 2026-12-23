@@ -24,25 +24,68 @@ data class CursorSnapshot(
  */
 object CursorController {
 
+    private const val LOCAL_PENDING_WINDOW_MS = 220L
+    private const val CUT_FALLBACK_WINDOW_MS = 450L
+
     private var selectionAnchor: Int = -1
     private var selectionFocus: Int = -1
+    private var lastKnownSelStart: Int = -1
+    private var lastKnownSelEnd: Int = -1
     private var pendingVerticalSelect: Boolean = false
+    private var hasLocalSelectionPending: Boolean = false
+    private var lastSelectionSentAtMs: Long = 0L
 
     fun resetAnchor() {
         selectionAnchor = -1
         selectionFocus = -1
+        lastKnownSelStart = -1
+        lastKnownSelEnd = -1
         pendingVerticalSelect = false
+        hasLocalSelectionPending = false
+        lastSelectionSentAtMs = 0L
+    }
+
+    fun hasPendingSelection(): Boolean {
+        return hasLocalSelectionPending &&
+            selectionAnchor >= 0 &&
+            selectionFocus >= 0 &&
+            selectionAnchor != selectionFocus &&
+            (SystemClock.uptimeMillis() - lastSelectionSentAtMs) <= CUT_FALLBACK_WINDOW_MS
+    }
+
+    fun resolveSelectionBounds(textLen: Int, etStart: Int, etEnd: Int): Pair<Int, Int>? {
+        if (textLen <= 0) return null
+        if (hasLocalSelectionPending &&
+            selectionAnchor in 0..textLen &&
+            selectionFocus in 0..textLen &&
+            selectionAnchor != selectionFocus &&
+            (SystemClock.uptimeMillis() - lastSelectionSentAtMs) <= CUT_FALLBACK_WINDOW_MS
+        ) {
+            val a = minOf(selectionAnchor, selectionFocus)
+            val b = maxOf(selectionAnchor, selectionFocus)
+            if (a < b) return a to b
+        }
+        if (etStart in 0..textLen && etEnd in 0..textLen && etStart != etEnd) {
+            return minOf(etStart, etEnd) to maxOf(etStart, etEnd)
+        }
+        return null
     }
 
     fun captureAnchor(ic: InputConnection?) {
         pendingVerticalSelect = false
+        hasLocalSelectionPending = false
         val et = extractText(ic)
-        if (et != null && et.text != null && et.selectionStart >= 0) {
+        if (et != null && et.text != null && et.selectionStart >= 0 && et.selectionEnd >= 0) {
             val len = et.text.length
             val start = et.selectionStart.coerceIn(0, len)
             val end = et.selectionEnd.coerceIn(0, len)
             selectionAnchor = start
             selectionFocus = end
+            lastKnownSelStart = start
+            lastKnownSelEnd = end
+        } else if (lastKnownSelStart >= 0 && lastKnownSelEnd >= 0) {
+            selectionAnchor = lastKnownSelStart
+            selectionFocus = lastKnownSelEnd
         } else {
             selectionAnchor = -1
             selectionFocus = -1
@@ -50,45 +93,85 @@ object CursorController {
     }
 
     /**
-     * 在宿主 EditText 异步处理完 ↑/↓ 按键并回调 onUpdateSelection 后同步焦点与选区：
-     * - 标准输入框原生支持 SHIFT+DPAD_UP/DOWN 逐视觉行扩选，直接同步 selectionFocus 即可
-     * - 极少数会清掉选区的自定义输入框，在此按新光标位恢复 (selectionAnchor, newSelEnd)，保证严格 1 行 1 行选
+     * 在宿主 EditText 异步处理完按键/setSelection 并回调 onUpdateSelection 后同步焦点与选区。
+     * 返回 true 表示此次宿主选区已被采纳，false 表示为刚发指令前的过期回包已忽略。
      */
     fun onHostSelectionUpdated(
         ic: InputConnection?,
         newSelStart: Int,
         newSelEnd: Int,
         selectMode: Boolean
-    ) {
-        if (newSelStart < 0 || newSelEnd < 0) return
+    ): Boolean {
+        if (newSelStart < 0 || newSelEnd < 0) return false
+        val now = SystemClock.uptimeMillis()
+        val hostMin = minOf(newSelStart, newSelEnd)
+        val hostMax = maxOf(newSelStart, newSelEnd)
+
+        if (hasLocalSelectionPending &&
+            selectionAnchor >= 0 &&
+            selectionFocus >= 0 &&
+            (now - lastSelectionSentAtMs) <= LOCAL_PENDING_WINDOW_MS
+        ) {
+            val expMin = minOf(selectionAnchor, selectionFocus)
+            val expMax = maxOf(selectionAnchor, selectionFocus)
+            if (hostMin == expMin && hostMax == expMax) {
+                hasLocalSelectionPending = false
+                pendingVerticalSelect = false
+                lastKnownSelStart = hostMin
+                lastKnownSelEnd = hostMax
+                return true
+            }
+            if (hostMin == hostMax && selectionAnchor != selectionFocus && !pendingVerticalSelect) {
+                // 忽略刚发出选区指令前尚未刷新的旧折叠回包，防止选区闪断或回跳
+                return false
+            }
+            if (hostMin != hostMax && (hostMin == selectionAnchor || hostMax == selectionAnchor)) {
+                // 连续微移过程中的中间帧回包，保留本地最新焦点等待最终确认
+                return false
+            }
+        }
+
+        lastKnownSelStart = hostMin
+        lastKnownSelEnd = hostMax
+
         if (!selectMode) {
             pendingVerticalSelect = false
-            selectionAnchor = newSelStart
-            selectionFocus = newSelEnd
-            return
+            hasLocalSelectionPending = false
+            selectionAnchor = hostMin
+            selectionFocus = hostMax
+            return true
         }
-        if (newSelStart != newSelEnd) {
+        if (hostMin != hostMax) {
             pendingVerticalSelect = false
+            hasLocalSelectionPending = false
             if (selectionAnchor < 0) {
-                selectionAnchor = newSelStart
-                selectionFocus = newSelEnd
+                selectionAnchor = hostMin
+                selectionFocus = hostMax
             } else {
                 selectionFocus = when {
-                    newSelStart == selectionAnchor -> newSelEnd
-                    newSelEnd == selectionAnchor -> newSelStart
-                    else -> newSelEnd
+                    hostMin == selectionAnchor -> hostMax
+                    hostMax == selectionAnchor -> hostMin
+                    else -> {
+                        selectionAnchor = hostMin
+                        hostMax
+                    }
                 }
             }
-            return
+            return true
         }
-        // 选区被宿主意外收起但光标确实上下移动了 1 视觉行：按锚点恢复选区
-        if (pendingVerticalSelect && selectionAnchor >= 0 && newSelEnd != selectionAnchor) {
+        // 选区被宿主意外收起但光标确实上下移动了 1 视觉行：按锚点恢复选区（严格按 min/max 下发）
+        if (pendingVerticalSelect && selectionAnchor >= 0 && hostMax != selectionAnchor) {
             pendingVerticalSelect = false
-            selectionFocus = newSelEnd
-            ic?.setSelection(selectionAnchor, newSelEnd)
+            selectionFocus = hostMax
+            hasLocalSelectionPending = true
+            lastSelectionSentAtMs = now
+            ic?.setSelection(minOf(selectionAnchor, hostMax), maxOf(selectionAnchor, hostMax))
+            return true
         } else {
             pendingVerticalSelect = false
-            selectionFocus = newSelEnd
+            hasLocalSelectionPending = false
+            selectionFocus = hostMax
+            return true
         }
     }
 
@@ -119,9 +202,8 @@ object CursorController {
         if (et != null && et.text != null) {
             val full = et.text.toString()
             val len = full.length
-            val start = et.selectionStart.coerceIn(0, len)
-            val end = et.selectionEnd.coerceIn(0, len)
-            val selLen = kotlin.math.abs(end - start)
+            val bounds = resolveSelectionBounds(len, et.selectionStart, et.selectionEnd)
+            val selLen = if (bounds != null) bounds.second - bounds.first else 0
             val focus = resolveCurrentFocus(et, len)
             val beforeStart = maxOf(0, focus - 12)
             val afterEnd = minOf(len, focus + 12)
@@ -142,6 +224,13 @@ object CursorController {
      * 也能通过对比 selectionAnchor 精准找到实际活动端，向左/向右连续选字绝不失灵。
      */
     private fun resolveCurrentFocus(et: ExtractedText, len: Int): Int {
+        if (hasLocalSelectionPending &&
+            selectionAnchor in 0..len &&
+            selectionFocus in 0..len &&
+            (SystemClock.uptimeMillis() - lastSelectionSentAtMs) <= LOCAL_PENDING_WINDOW_MS
+        ) {
+            return selectionFocus
+        }
         val s = et.selectionStart.coerceIn(0, len)
         val e = et.selectionEnd.coerceIn(0, len)
         if (s == e) return e
@@ -188,6 +277,7 @@ object CursorController {
         val keyCode = if (down) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP
         if (!selectMode) {
             pendingVerticalSelect = false
+            hasLocalSelectionPending = false
             dispatchKey(ic, keyCode, 0)
             return
         }
@@ -195,6 +285,7 @@ object CursorController {
         if (selectionAnchor < 0) {
             captureAnchor(ic)
         }
+        hasLocalSelectionPending = false
         pendingVerticalSelect = true
         dispatchShiftedKey(ic, keyCode, 1)
     }
@@ -255,6 +346,8 @@ object CursorController {
 
     fun collapseSelection(ic: InputConnection?) {
         if (ic == null) return
+        pendingVerticalSelect = false
+        hasLocalSelectionPending = false
         val et = extractText(ic)
         if (et != null && et.text != null) {
             val len = et.text.length
@@ -262,6 +355,8 @@ object CursorController {
             ic.setSelection(endPos, endPos)
             selectionAnchor = endPos
             selectionFocus = endPos
+            lastKnownSelStart = endPos
+            lastKnownSelEnd = endPos
         } else {
             if (hasActiveSelection(ic)) {
                 dispatchKey(ic, KeyEvent.KEYCODE_DPAD_RIGHT, 0)
@@ -273,15 +368,22 @@ object CursorController {
     private fun applySelection(ic: InputConnection, et: ExtractedText, target: Int, selectMode: Boolean) {
         val len = et.text?.length ?: 0
         val safeTarget = target.coerceIn(0, len)
+        val now = SystemClock.uptimeMillis()
+        pendingVerticalSelect = false
         if (selectMode) {
             if (selectionAnchor < 0 || selectionAnchor > len) {
                 selectionAnchor = et.selectionStart.coerceIn(0, len)
             }
             selectionFocus = safeTarget
-            ic.setSelection(selectionAnchor, safeTarget)
+            hasLocalSelectionPending = true
+            lastSelectionSentAtMs = now
+            // 严格按 min <= max 下发，避免反向选字时部分输入框/WebView 异常收起或忽略选区
+            ic.setSelection(minOf(selectionAnchor, safeTarget), maxOf(selectionAnchor, safeTarget))
         } else {
             selectionAnchor = safeTarget
             selectionFocus = safeTarget
+            hasLocalSelectionPending = true
+            lastSelectionSentAtMs = now
             ic.setSelection(safeTarget, safeTarget)
         }
     }

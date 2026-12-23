@@ -364,6 +364,7 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var cursorGesturePadView: CursorGesturePadView
     private var isCursorSelectMode = false
     private var isSelectAllCutReady = false
+    private var hasActiveTextSelection = false
     private var isGestureSlideActive = false
     private var gestureDownRawX = 0f
     private var gestureDownRawY = 0f
@@ -758,6 +759,7 @@ class PureInputMethodService : InputMethodService() {
         pendingVoiceForTranslate = false
         isCursorSelectMode = false
         isSelectAllCutReady = false
+        hasActiveTextSelection = false
         CursorController.resetAnchor()
         sessionCommittedPrefix = ""
         expandedSelectedSyllable = null
@@ -814,7 +816,12 @@ class PureInputMethodService : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        CursorController.onHostSelectionUpdated(currentInputConnection, newSelStart, newSelEnd, isCursorSelectMode)
+        val selectionAccepted = CursorController.onHostSelectionUpdated(
+            currentInputConnection,
+            newSelStart,
+            newSelEnd,
+            isCursorSelectMode
+        )
         // 若宿主输入框被外部清空或手动点移光标导致 composing 已被撤销，自动同步清空本地残留拼音防止卡死打不出字
         if (composingPinyin.isNotEmpty() &&
             candidatesStart == -1 &&
@@ -835,6 +842,11 @@ class PureInputMethodService : InputMethodService() {
             showIdleStatusView()
         }
         if (activePanel == BodyPanel.CURSOR_EDIT) {
+            if (selectionAccepted && !isSelectAllCutReady) {
+                val hostHasSel = newSelStart >= 0 && newSelEnd >= 0 && newSelStart != newSelEnd
+                hasActiveTextSelection = hostHasSel || CursorController.hasPendingSelection()
+                updateSelectAllCutBtnStyle()
+            }
             refreshCursorPreview()
         }
     }
@@ -850,6 +862,7 @@ class PureInputMethodService : InputMethodService() {
         expandedSelectedSyllable = null
         isCursorSelectMode = false
         isSelectAllCutReady = false
+        hasActiveTextSelection = false
         CursorController.resetAnchor()
         showBodyPanel(BodyPanel.QWERTY)
         showIdleStatusView()
@@ -2480,11 +2493,13 @@ class PureInputMethodService : InputMethodService() {
         }
         if (panel == BodyPanel.CURSOR_EDIT) {
             isSelectAllCutReady = false
+            hasActiveTextSelection = CursorController.hasActiveSelection(currentInputConnection)
             updateCursorSelectBtnStyle()
             updateSelectAllCutBtnStyle()
             refreshCursorPreview()
         } else {
             isSelectAllCutReady = false
+            hasActiveTextSelection = false
             isCursorSelectMode = false
             CursorController.resetAnchor()
             stopCursorRepeat()
@@ -2572,16 +2587,20 @@ class PureInputMethodService : InputMethodService() {
         attachRepeatCursorTouch(upBtn, CursorAction.UP)
 
         cursorSelectAllCutBtn = makeCompactCursorBtn("全选", 11.5f, true) {
-            if (!isSelectAllCutReady) {
+            val canCut = isSelectAllCutReady || hasActiveTextSelection || CursorController.hasActiveSelection(currentInputConnection)
+            if (!canCut) {
                 currentInputConnection?.performContextMenuAction(android.R.id.selectAll)
                 isSelectAllCutReady = true
+                hasActiveTextSelection = true
                 isCursorSelectMode = false
                 updateSelectAllCutBtnStyle()
                 updateCursorSelectBtnStyle()
                 uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
             } else {
-                performSafeCopyOrCut(isCut = true, allowWholeFallback = true)
+                val wholeFallback = isSelectAllCutReady
+                performSafeCopyOrCut(isCut = true, allowWholeFallback = wholeFallback)
                 isSelectAllCutReady = false
+                hasActiveTextSelection = false
                 isCursorSelectMode = false
                 CursorController.resetAnchor()
                 updateSelectAllCutBtnStyle()
@@ -2610,14 +2629,16 @@ class PureInputMethodService : InputMethodService() {
 
         cursorSelectToggleBtn = makeCompactCursorBtn("选择", 11.5f, false) {
             isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
             if (!isCursorSelectMode) {
                 isCursorSelectMode = true
                 CursorController.captureAnchor(currentInputConnection)
+                hasActiveTextSelection = CursorController.hasActiveSelection(currentInputConnection)
             } else {
                 isCursorSelectMode = false
                 CursorController.collapseSelection(currentInputConnection)
+                hasActiveTextSelection = false
             }
+            updateSelectAllCutBtnStyle()
             updateCursorSelectBtnStyle()
             refreshCursorPreview()
         }
@@ -2629,6 +2650,7 @@ class PureInputMethodService : InputMethodService() {
             performSafeCopyOrCut(isCut = false)
             CursorController.collapseSelection(currentInputConnection)
             isSelectAllCutReady = false
+            hasActiveTextSelection = false
             isCursorSelectMode = false
             CursorController.resetAnchor()
             updateSelectAllCutBtnStyle()
@@ -2657,6 +2679,7 @@ class PureInputMethodService : InputMethodService() {
 
         val safePasteBtn = makeCompactCursorBtn("粘贴", 11.5f, true) {
             isSelectAllCutReady = false
+            hasActiveTextSelection = false
             isCursorSelectMode = false
             CursorController.resetAnchor()
             updateSelectAllCutBtnStyle()
@@ -2682,14 +2705,16 @@ class PureInputMethodService : InputMethodService() {
         }
         val homeBtn = makeCompactCursorBtn("文首", 11.5f, true) {
             isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
             CursorController.moveToEdge(currentInputConnection, toEnd = false, selectMode = isCursorSelectMode)
+            hasActiveTextSelection = CursorController.hasPendingSelection()
+            updateSelectAllCutBtnStyle()
             refreshCursorPreview()
         }
         val endBtn = makeCompactCursorBtn("文尾", 11.5f, true) {
             isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
             CursorController.moveToEdge(currentInputConnection, toEnd = true, selectMode = isCursorSelectMode)
+            hasActiveTextSelection = CursorController.hasPendingSelection()
+            updateSelectAllCutBtnStyle()
             refreshCursorPreview()
         }
 
@@ -2754,10 +2779,14 @@ class PureInputMethodService : InputMethodService() {
     private fun updateSelectAllCutBtnStyle() {
         if (!::cursorSelectAllCutBtn.isInitialized) return
         val t = currentTheme
-        cursorSelectAllCutBtn.text = if (isSelectAllCutReady) "剪切" else "全选"
-        cursorSelectAllCutBtn.setTextColor(Color.parseColor(if (isSelectAllCutReady) t.accentText else t.funcKeyText))
+        val showCut = isSelectAllCutReady || hasActiveTextSelection
+        val desiredTag = "${t.id}:${if (showCut) 1 else 0}"
+        if (cursorSelectAllCutBtn.tag == desiredTag) return
+        cursorSelectAllCutBtn.tag = desiredTag
+        cursorSelectAllCutBtn.text = if (showCut) "剪切" else "全选"
+        cursorSelectAllCutBtn.setTextColor(Color.parseColor(if (showCut) t.accentText else t.funcKeyText))
         cursorSelectAllCutBtn.background = keyBg(
-            if (isSelectAllCutReady) t.accentBg else t.funcKeyBg,
+            if (showCut) t.accentBg else t.funcKeyBg,
             t.accentPressedBg,
             6
         )
@@ -2766,7 +2795,13 @@ class PureInputMethodService : InputMethodService() {
     private fun refreshCursorPreview() {
         if (activePanel != BodyPanel.CURSOR_EDIT) return
         // 保留实时插入点读取功能（仅移除光标面板顶部的预览条界面），供手写滑控与精准选区使用
-        CursorController.readSnapshot(currentInputConnection)
+        val snap = CursorController.readSnapshot(currentInputConnection)
+        hasActiveTextSelection = if (isSelectAllCutReady) {
+            true
+        } else {
+            snap.selectedLen > 0 || CursorController.hasPendingSelection()
+        }
+        updateSelectAllCutBtnStyle()
         if (isGestureSlideActive) {
             updateGesturePadPreview()
         }
@@ -2775,7 +2810,6 @@ class PureInputMethodService : InputMethodService() {
     private fun executeCursorAction(action: CursorAction) {
         if (isSelectAllCutReady) {
             isSelectAllCutReady = false
-            updateSelectAllCutBtnStyle()
         }
         val ic = currentInputConnection
         when (action) {
@@ -2787,6 +2821,12 @@ class PureInputMethodService : InputMethodService() {
             CursorAction.WORD_RIGHT -> CursorController.moveByWord(ic, forward = true, selectMode = isCursorSelectMode)
             CursorAction.NONE -> return
         }
+        if (action == CursorAction.UP || action == CursorAction.DOWN) {
+            if (!isCursorSelectMode) hasActiveTextSelection = false
+        } else {
+            hasActiveTextSelection = isCursorSelectMode && CursorController.hasPendingSelection()
+        }
+        updateSelectAllCutBtnStyle()
         uiHandler.postDelayed({ refreshCursorPreview() }, 25L)
     }
 
@@ -2871,9 +2911,9 @@ class PureInputMethodService : InputMethodService() {
      */
     @SuppressLint("ClickableViewAccessibility")
     private fun attachFreeSlideTileTouch(tile: Button) {
-        val stepX = maxOf(10f, dp(11).toFloat())
-        val stepY = maxOf(18f, dp(22).toFloat())
-        val dragTriggerDist = dp(8).toFloat()
+        val stepX = maxOf(10f, dp(12).toFloat())
+        val stepY = maxOf(20f, dp(24).toFloat())
+        val dragTriggerDist = dp(6).toFloat()
         val stackLoc = IntArray(2)
 
         tile.setOnTouchListener { view, event ->
@@ -2901,6 +2941,9 @@ class PureInputMethodService : InputMethodService() {
                         if (moved >= dragTriggerDist) {
                             uiHandler.removeCallbacks(gestureLongPressRunnable)
                             activateCursorGesturePad(event.rawX, event.rawY)
+                            // 保留触发前的初始轻微位移，避免前 6dp 移动量被吞掉导致微移选不中字
+                            gestureCarryX = event.rawX - gestureDownRawX
+                            gestureCarryY = event.rawY - gestureDownRawY
                         }
                     }
                     if (isGestureSlideActive) {
@@ -2935,6 +2978,13 @@ class PureInputMethodService : InputMethodService() {
                             movedCursor = true
                         }
                         if (movedCursor) {
+                            if (isSelectAllCutReady) isSelectAllCutReady = false
+                            if (!isCursorSelectMode) {
+                                hasActiveTextSelection = false
+                            } else if (stepsX != 0) {
+                                hasActiveTextSelection = CursorController.hasPendingSelection()
+                            }
+                            updateSelectAllCutBtnStyle()
                             updateGesturePadPreview()
                         }
                     }
@@ -3917,7 +3967,29 @@ class PureInputMethodService : InputMethodService() {
     private fun performSafeCopyOrCut(isCut: Boolean, allowWholeFallback: Boolean = false) {
         if (isPasswordLocked) return
         val ic = currentInputConnection ?: return
-        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        var selected = try {
+            ic.getSelectedText(0)?.toString().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+        var fallbackRange: Pair<Int, Int>? = null
+        if (selected.isEmpty()) {
+            val et = try {
+                ic.getExtractedText(ExtractedTextRequest(), 0)
+            } catch (_: Exception) {
+                null
+            }
+            val etText = et?.text?.toString().orEmpty()
+            val bounds = CursorController.resolveSelectionBounds(
+                etText.length,
+                et?.selectionStart ?: -1,
+                et?.selectionEnd ?: -1
+            )
+            if (etText.isNotEmpty() && bounds != null) {
+                selected = etText.substring(bounds.first, bounds.second)
+                fallbackRange = bounds
+            }
+        }
         val captured: String
         val hadSelection: Boolean
         var usedWholeFallback = false
@@ -3926,7 +3998,11 @@ class PureInputMethodService : InputMethodService() {
             captured = selected
             hadSelection = true
         } else if (!isCut || allowWholeFallback) {
-            val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString().orEmpty()
+            val extracted = try {
+                ic.getExtractedText(ExtractedTextRequest(), 0)?.text?.toString().orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
             captured = if (extracted.isNotEmpty()) {
                 extracted
             } else {
@@ -3950,6 +4026,9 @@ class PureInputMethodService : InputMethodService() {
         )
         if (isCut) {
             if (hadSelection) {
+                if (fallbackRange != null) {
+                    ic.setSelection(fallbackRange.first, fallbackRange.second)
+                }
                 ic.commitText("", 1)
             } else if (usedWholeFallback) {
                 val et = ic.getExtractedText(ExtractedTextRequest(), 0)
@@ -5686,8 +5765,9 @@ class PureInputMethodService : InputMethodService() {
                     deleteRepeatCount = 0
                     performDeleteTick(repeatCount = 0, refreshPredictAfter = false)
                     if (activePanel == BodyPanel.CURSOR_EDIT) {
-                        if (isSelectAllCutReady) {
+                        if (isSelectAllCutReady || hasActiveTextSelection) {
                             isSelectAllCutReady = false
+                            hasActiveTextSelection = false
                             updateSelectAllCutBtnStyle()
                         }
                         if (isCursorSelectMode) {
