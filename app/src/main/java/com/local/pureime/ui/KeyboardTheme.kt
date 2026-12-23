@@ -2,7 +2,7 @@ package com.local.pureime.ui
 
 /**
  * 听写输入法 7 套精选护眼高对比度皮肤：
- * 1. 曜石黑  2. 极简白  3. 深海蓝  4. 森林绿  5. 薰衣草紫  6. 樱花粉  7. 琥珀金
+ * 1. 曜石黑  2. 极简白  3. 深海蓝  4. 青色  5. 薰衣草紫  6. 樱花粉  7. 黄色
  */
 data class KeyboardTheme(
     val id: String,
@@ -149,41 +149,41 @@ data class KeyboardTheme(
                 meterTrackBg = "#BFDBFE",
                 meterFillBg = "#1D4ED8"
             ),
-            // 4. 森林绿（清新翠绿浅色高对比）
+            // 4. 青色（清爽浅青高对比）
             KeyboardTheme(
-                id = "forest",
-                displayName = "森林绿",
-                swatchHex = "#059669",
+                id = "cyan",
+                displayName = "青色",
+                swatchHex = "#0891B2",
                 isLight = true,
-                rootBg = "#D1FAE5",
-                candidateBarBg = "#ECFDF5",
-                overlayBg = "#EFFDF6",
+                rootBg = "#CFFAFE",
+                candidateBarBg = "#ECFEFF",
+                overlayBg = "#F0FDFF",
                 keyNormalBg = "#FFFFFF",
-                keyPressedBg = "#A7F3D0",
-                keyText = "#022C22",
-                funcKeyBg = "#A7F3D0",
-                funcKeyPressedBg = "#6EE7B7",
-                funcKeyText = "#064E3B",
-                accentBg = "#047857",
-                accentPressedBg = "#065F46",
+                keyPressedBg = "#A5F3FC",
+                keyText = "#083344",
+                funcKeyBg = "#A5F3FC",
+                funcKeyPressedBg = "#67E8F9",
+                funcKeyText = "#155E75",
+                accentBg = "#0E7490",
+                accentPressedBg = "#155E75",
                 accentText = "#FFFFFF",
-                secondaryAccentBg = "#0F766E",
-                secondaryAccentPressedBg = "#115E59",
-                capsLockBg = "#047857",
+                secondaryAccentBg = "#155E75",
+                secondaryAccentPressedBg = "#164E63",
+                capsLockBg = "#0E7490",
                 candidateNormalBg = "#FFFFFF",
-                candidatePressedBg = "#A7F3D0",
-                candidateNormalText = "#064E3B",
-                candidateHighlightBg = "#047857",
+                candidatePressedBg = "#A5F3FC",
+                candidateNormalText = "#155E75",
+                candidateHighlightBg = "#0E7490",
                 candidateHighlightText = "#FFFFFF",
-                idleHintText = "#047857",
+                idleHintText = "#0E7490",
                 statusNormalText = "#166534",
-                statusPinyinText = "#065F46",
+                statusPinyinText = "#0E7490",
                 statusDangerText = "#DC2626",
                 statusWarnText = "#B45309",
-                toolbarNeutralBg = "#065F46",
+                toolbarNeutralBg = "#0E7490",
                 toolbarShredBg = "#B91C1C",
-                meterTrackBg = "#A7F3D0",
-                meterFillBg = "#047857"
+                meterTrackBg = "#A5F3FC",
+                meterFillBg = "#0E7490"
             ),
             // 5. 薰衣草紫（柔和丁香浅色高对比）
             KeyboardTheme(
@@ -257,47 +257,52 @@ data class KeyboardTheme(
                 meterTrackBg = "#FBCFE8",
                 meterFillBg = "#DB2777"
             ),
-            // 7. 琥珀金（暖金浅色高对比）
+            // 7. 黄色（明亮浅黄高对比）
             KeyboardTheme(
-                id = "amber",
-                displayName = "琥珀金",
-                swatchHex = "#D97706",
+                id = "yellow",
+                displayName = "黄色",
+                swatchHex = "#FACC15",
                 isLight = true,
-                rootBg = "#FEF3C7",
-                candidateBarBg = "#FFFBEB",
-                overlayBg = "#FFFDF2",
+                rootBg = "#FEF9C3",
+                candidateBarBg = "#FEFCE8",
+                overlayBg = "#FFFDF0",
                 keyNormalBg = "#FFFFFF",
-                keyPressedBg = "#FDE68A",
-                keyText = "#451A03",
-                funcKeyBg = "#FDE68A",
-                funcKeyPressedBg = "#FCD34D",
-                funcKeyText = "#78350F",
-                accentBg = "#B45309",
-                accentPressedBg = "#92400E",
+                keyPressedBg = "#FEF08A",
+                keyText = "#422006",
+                funcKeyBg = "#FEF08A",
+                funcKeyPressedBg = "#FDE047",
+                funcKeyText = "#713F12",
+                accentBg = "#A16207",
+                accentPressedBg = "#854D0E",
                 accentText = "#FFFFFF",
-                secondaryAccentBg = "#92400E",
-                secondaryAccentPressedBg = "#78350F",
-                capsLockBg = "#B45309",
+                secondaryAccentBg = "#854D0E",
+                secondaryAccentPressedBg = "#713F12",
+                capsLockBg = "#A16207",
                 candidateNormalBg = "#FFFFFF",
-                candidatePressedBg = "#FDE68A",
-                candidateNormalText = "#78350F",
-                candidateHighlightBg = "#B45309",
+                candidatePressedBg = "#FEF08A",
+                candidateNormalText = "#713F12",
+                candidateHighlightBg = "#A16207",
                 candidateHighlightText = "#FFFFFF",
-                idleHintText = "#92400E",
+                idleHintText = "#854D0E",
                 statusNormalText = "#166534",
-                statusPinyinText = "#B45309",
+                statusPinyinText = "#854D0E",
                 statusDangerText = "#DC2626",
-                statusWarnText = "#92400E",
-                toolbarNeutralBg = "#92400E",
+                statusWarnText = "#854D0E",
+                toolbarNeutralBg = "#854D0E",
                 toolbarShredBg = "#B91C1C",
-                meterTrackBg = "#FDE68A",
-                meterFillBg = "#B45309"
+                meterTrackBg = "#FEF08A",
+                meterFillBg = "#A16207"
             )
         )
 
         fun byId(id: String?): KeyboardTheme {
             if (id.isNullOrEmpty()) return ALL[0]
-            return ALL.firstOrNull { it.id == id } ?: ALL[0]
+            val normalized = when (id) {
+                "forest" -> "cyan"
+                "amber" -> "yellow"
+                else -> id
+            }
+            return ALL.firstOrNull { it.id == normalized } ?: ALL[0]
         }
     }
 }

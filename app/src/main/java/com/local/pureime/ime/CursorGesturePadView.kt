@@ -88,6 +88,11 @@ class CursorGesturePadView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun updateHint(hint: String) {
+        hintText = hint
+        invalidate()
+    }
+
     fun startStroke(x: Float, y: Float) {
         strokePath.reset()
         strokePath.moveTo(x, y)
