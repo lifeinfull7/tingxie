@@ -44,14 +44,22 @@ object CryptoStore {
     private var cachedWordFreq: MutableMap<String, Int>? = null
     private var cachedBigrams: MutableMap<String, MutableMap<String, Int>>? = null
     private var cachedUserDict: MutableList<UserDictEntry>? = null
+    @Volatile
+    private var cachedSecretKey: SecretKey? = null
+    @Volatile
+    private var cachedSettings: ImeSettings? = null
     private var dirtyWordCount = 0
     private var dirtyBigramCount = 0
     private var dirtyUserDictCount = 0
 
     private fun getOrCreateKey(): SecretKey {
+        cachedSecretKey?.let { return it }
         val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) {
+            cachedSecretKey = existing
+            return existing
+        }
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
@@ -63,7 +71,7 @@ object CryptoStore {
             .setKeySize(256)
             .build()
         generator.init(spec)
-        return generator.generateKey()
+        return generator.generateKey().also { cachedSecretKey = it }
     }
 
     fun encryptAndWriteBlob(context: Context, fileName: String, plainText: String) {
@@ -112,6 +120,7 @@ object CryptoStore {
     fun deleteBlob(context: Context, fileName: String) {
         synchronized(this) {
             File(context.filesDir, fileName).delete()
+            if (fileName == FILE_SETTINGS) cachedSettings = null
         }
     }
 
@@ -128,7 +137,8 @@ object CryptoStore {
     )
 
     fun loadSettings(context: Context): ImeSettings {
-        val json = readAndDecryptBlob(context, FILE_SETTINGS) ?: return ImeSettings()
+        cachedSettings?.let { return it }
+        val json = readAndDecryptBlob(context, FILE_SETTINGS) ?: return ImeSettings().also { cachedSettings = it }
         return try {
             val obj = JSONObject(json)
             val tbArr = obj.optJSONArray("toolbarIds")
@@ -152,13 +162,18 @@ object CryptoStore {
                 transDstLang = obj.optString("transDstLang", "en"),
                 toolbarIds = parsedToolbar,
                 traditionalInput = obj.optBoolean("traditionalInput", false)
-            )
+            ).also { cachedSettings = it }
         } catch (_: Exception) {
-            ImeSettings()
+            ImeSettings().also { cachedSettings = it }
         }
     }
 
+    fun updateSettingsCache(settings: ImeSettings) {
+        cachedSettings = settings
+    }
+
     fun saveSettings(context: Context, settings: ImeSettings) {
+        cachedSettings = settings
         val tbArr = JSONArray()
         ToolbarCatalog.sanitize(settings.toolbarIds).forEach { tbArr.put(it) }
         val obj = JSONObject().apply {

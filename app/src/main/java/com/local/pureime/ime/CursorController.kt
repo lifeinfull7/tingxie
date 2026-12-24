@@ -72,6 +72,13 @@ object CursorController {
     }
 
     fun captureAnchor(ic: InputConnection?) {
+        captureAnchorAndCheckSelection(ic)
+    }
+
+    /**
+     * 单次 IPC 同时记录选区锚点并返回当前是否已有非空选区，避免点「选择」时重复调用 getExtractedText。
+     */
+    fun captureAnchorAndCheckSelection(ic: InputConnection?): Boolean {
         pendingVerticalSelect = false
         hasLocalSelectionPending = false
         val et = extractText(ic)
@@ -83,12 +90,15 @@ object CursorController {
             selectionFocus = end
             lastKnownSelStart = start
             lastKnownSelEnd = end
+            return start != end
         } else if (lastKnownSelStart >= 0 && lastKnownSelEnd >= 0) {
             selectionAnchor = lastKnownSelStart
             selectionFocus = lastKnownSelEnd
+            return lastKnownSelStart != lastKnownSelEnd
         } else {
             selectionAnchor = -1
             selectionFocus = -1
+            return false
         }
     }
 

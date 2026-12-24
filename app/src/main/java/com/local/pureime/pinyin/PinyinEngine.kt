@@ -1066,10 +1066,28 @@ class PinyinEngine(private val context: Context) {
         limit: Int
     ) {
         when (input) {
-            "dian" -> {
+            "dian", "zhongxindian", "zhongxind" -> {
                 if (ordered.none { it.text == "\u2022" }) {
                     val pos = minOf(1, ordered.size)
                     ordered.add(pos, PinyinCandidate("\u2022", input.length, 5_000_000_000L))
+                }
+            }
+            "zxd" -> {
+                if (ordered.none { it.text == "\u2022" }) {
+                    val pos = minOf(2, ordered.size)
+                    ordered.add(pos, PinyinCandidate("\u2022", input.length, 3_200_000_000L))
+                }
+            }
+            "wenhao", "wenh" -> {
+                if (ordered.none { it.text == "❓" }) {
+                    val pos = minOf(1, ordered.size)
+                    ordered.add(pos, PinyinCandidate("❓", input.length, 5_000_000_000L))
+                }
+            }
+            "wh" -> {
+                if (ordered.none { it.text == "❓" }) {
+                    val pos = minOf(2, ordered.size)
+                    ordered.add(pos, PinyinCandidate("❓", input.length, 3_200_000_000L))
                 }
             }
             "dengyu", "dengy", "dyu" -> {

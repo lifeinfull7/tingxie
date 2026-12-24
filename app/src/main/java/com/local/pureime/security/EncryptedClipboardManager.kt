@@ -33,6 +33,9 @@ object EncryptedClipboardManager {
     private val hexChars = "0123456789abcdef"
 
     private val recentDecoys: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
+    private val diskWriteLock = Any()
+    @Volatile
+    private var cachedHistory: List<VaultClipItem>? = null
     @Volatile
     private var lastWriteTimestamp = 0L
 
@@ -87,32 +90,58 @@ object EncryptedClipboardManager {
         return decoy
     }
 
+    private fun normalizeHistory(items: List<VaultClipItem>): List<VaultClipItem> {
+        val pinned = items.filter { it.pinned }.sortedByDescending { it.timestamp }
+        val normal = items.filterNot { it.pinned }.sortedByDescending { it.timestamp }
+            .take(maxOf(0, MAX_HISTORY - pinned.size))
+        return (pinned + normal).take(MAX_HISTORY)
+    }
+
+    /**
+     * 立即在内存中插入剪贴板条目并返回最新快照（<0.1ms，供主线程复制/剪切零卡顿响应）。
+     */
+    fun saveToVaultMemoryImmediate(
+        context: Context,
+        realText: String,
+        source: String
+    ): List<VaultClipItem> {
+        if (realText.isEmpty()) return loadHistory(context)
+        synchronized(this) {
+            val list = loadHistory(context).toMutableList()
+            val existing = list.firstOrNull { it.text == realText }
+            val keepPinned = existing?.pinned ?: false
+            list.removeAll { it.text == realText }
+            val now = System.currentTimeMillis()
+            list.add(
+                0,
+                VaultClipItem(
+                    id = now,
+                    text = realText,
+                    timestamp = now,
+                    pinned = keepPinned,
+                    source = source
+                )
+            )
+            return normalizeHistory(list).also { cachedHistory = it }
+        }
+    }
+
+    fun persistHistoryToDisk(context: Context, snapshot: List<VaultClipItem>? = null) {
+        val toSave = snapshot ?: cachedHistory ?: return
+        synchronized(diskWriteLock) {
+            writeListToDisk(context, toSave)
+        }
+    }
+
     fun saveToVault(
         context: Context,
         realText: String,
         source: String,
         writeDecoyToSystem: Boolean = true
     ): String {
-        val cleaned = realText
-        if (cleaned.isNotEmpty()) {
-            synchronized(this) {
-                val list = loadHistory(context).toMutableList()
-                val existing = list.firstOrNull { it.text == cleaned }
-                val keepPinned = existing?.pinned ?: false
-                list.removeAll { it.text == cleaned }
-                val now = System.currentTimeMillis()
-                list.add(
-                    0,
-                    VaultClipItem(
-                        id = now,
-                        text = cleaned,
-                        timestamp = now,
-                        pinned = keepPinned,
-                        source = source
-                    )
-                )
-                saveListLocked(context, list)
-            }
+        if (realText.isNotEmpty()) {
+            val updated = saveToVaultMemoryImmediate(context, realText, source)
+            persistHistoryToDisk(context, updated)
         }
         return if (writeDecoyToSystem) writeDecoyToSystemClipboard(context) else ""
     }
@@ -160,65 +189,87 @@ object EncryptedClipboardManager {
     }
 
     fun loadHistory(context: Context): List<VaultClipItem> {
-        val json = CryptoStore.readAndDecryptBlob(context, FILE_REAL_CLIPBOARD) ?: return emptyList()
-        return try {
-            val arr = JSONArray(json)
-            val result = ArrayList<VaultClipItem>(arr.length())
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                val text = obj.optString("text", "")
-                if (text.isEmpty()) continue
-                result.add(
-                    VaultClipItem(
-                        id = obj.optLong("id", i.toLong()),
-                        text = text,
-                        timestamp = obj.optLong("ts", 0L),
-                        pinned = obj.optBoolean("pinned", false),
-                        source = obj.optString("src", "安全复制")
+        cachedHistory?.let { return it }
+        synchronized(this) {
+            cachedHistory?.let { return it }
+            val json = CryptoStore.readAndDecryptBlob(context, FILE_REAL_CLIPBOARD)
+                ?: return emptyList<VaultClipItem>().also { cachedHistory = it }
+            val loaded = try {
+                val arr = JSONArray(json)
+                val result = ArrayList<VaultClipItem>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val text = obj.optString("text", "")
+                    if (text.isEmpty()) continue
+                    result.add(
+                        VaultClipItem(
+                            id = obj.optLong("id", i.toLong()),
+                            text = text,
+                            timestamp = obj.optLong("ts", 0L),
+                            pinned = obj.optBoolean("pinned", false),
+                            source = obj.optString("src", "安全复制")
+                        )
                     )
-                )
+                }
+                normalizeHistory(result)
+            } catch (_: Exception) {
+                emptyList()
             }
-            result.sortedWith(compareByDescending<VaultClipItem> { it.pinned }.thenByDescending { it.timestamp })
-        } catch (_: Exception) {
-            emptyList()
+            cachedHistory = loaded
+            return loaded
+        }
+    }
+
+    fun togglePinMemoryImmediate(context: Context, id: Long): List<VaultClipItem> {
+        synchronized(this) {
+            val updated = normalizeHistory(loadHistory(context).map { item ->
+                if (item.id == id) item.copy(pinned = !item.pinned) else item
+            })
+            cachedHistory = updated
+            return updated
+        }
+    }
+
+    fun deleteItemMemoryImmediate(context: Context, id: Long): List<VaultClipItem> {
+        synchronized(this) {
+            val updated = normalizeHistory(loadHistory(context).filterNot { it.id == id })
+            cachedHistory = updated
+            return updated
+        }
+    }
+
+    fun clearUnpinnedMemoryImmediate(context: Context): List<VaultClipItem> {
+        synchronized(this) {
+            val kept = normalizeHistory(loadHistory(context).filter { it.pinned })
+            cachedHistory = kept
+            return kept
         }
     }
 
     fun togglePin(context: Context, id: Long) {
-        synchronized(this) {
-            val updated = loadHistory(context).map { item ->
-                if (item.id == id) item.copy(pinned = !item.pinned) else item
-            }
-            saveListLocked(context, updated)
-        }
+        persistHistoryToDisk(context, togglePinMemoryImmediate(context, id))
     }
 
     fun deleteItem(context: Context, id: Long) {
-        synchronized(this) {
-            val updated = loadHistory(context).filterNot { it.id == id }
-            saveListLocked(context, updated)
-        }
+        persistHistoryToDisk(context, deleteItemMemoryImmediate(context, id))
     }
 
     fun clearUnpinned(context: Context) {
-        synchronized(this) {
-            val kept = loadHistory(context).filter { it.pinned }
-            saveListLocked(context, kept)
-        }
+        persistHistoryToDisk(context, clearUnpinnedMemoryImmediate(context))
     }
 
     fun clearAll(context: Context) {
         synchronized(this) {
+            cachedHistory = emptyList()
+        }
+        synchronized(diskWriteLock) {
             CryptoStore.deleteBlob(context, FILE_REAL_CLIPBOARD)
         }
     }
 
     fun countItems(context: Context): Int = loadHistory(context).size
 
-    private fun saveListLocked(context: Context, items: List<VaultClipItem>) {
-        val pinned = items.filter { it.pinned }
-        val normal = items.filterNot { it.pinned }.take(maxOf(0, MAX_HISTORY - pinned.size))
-        val combined = (pinned + normal).take(MAX_HISTORY)
+    private fun writeListToDisk(context: Context, combined: List<VaultClipItem>) {
         val arr = JSONArray()
         for (it in combined) {
             val obj = JSONObject().apply {

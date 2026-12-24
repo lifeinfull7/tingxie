@@ -454,14 +454,17 @@ class PureInputMethodService : InputMethodService() {
 
     // 光标四向/按词长按连续移动
     private var repeatCursorAction: CursorAction = CursorAction.NONE
+    private val cursorPreviewFallbackRunnable = Runnable {
+        refreshCursorPreview(forceSnapshot = true)
+    }
     private val cursorRepeatRunnable = object : Runnable {
         override fun run() {
             if (repeatCursorAction == CursorAction.NONE) return
             executeCursorAction(repeatCursorAction)
             val delay = when (repeatCursorAction) {
-                CursorAction.WORD_LEFT, CursorAction.WORD_RIGHT -> 140L
-                CursorAction.UP, CursorAction.DOWN -> 165L
-                else -> 65L
+                CursorAction.WORD_LEFT, CursorAction.WORD_RIGHT -> 115L
+                CursorAction.UP, CursorAction.DOWN -> 80L
+                else -> 60L
             }
             uiHandler.postDelayed(this, delay)
         }
@@ -567,6 +570,7 @@ class PureInputMethodService : InputMethodService() {
         safeExecute(pinyinExecutor) { pinyinEngine.ensureOpen() }
         safeExecute(predictExecutor) { predictEngine.ensureOpen() }
         safeExecute(auxExecutor) {
+            EncryptedClipboardManager.loadHistory(applicationContext)
             emojiEngine.ensureLoaded()
             translator.ensureOpen()
             if (isTraditionalInput) {
@@ -2535,17 +2539,24 @@ class PureInputMethodService : InputMethodService() {
      * 只有点击工具栏/工具箱里的“剪贴板”才弹出总剪贴板历史。
      */
     private fun performSafePasteLatest() {
-        if (decoyClipboardGuard && !isSensitiveLocked && !isPasswordLocked) {
-            EncryptedClipboardManager.interceptSystemClipboardIfNeeded(this, skipCapture = false)
-        }
         val latest = EncryptedClipboardManager.loadLatest(this)
         if (latest == null || latest.text.isEmpty()) {
             flashStatus("加密剪贴板暂无最近复制内容", currentTheme.statusWarnText)
-            return
+        } else {
+            currentInputConnection?.commitText(latest.text, 1)
+            if (activePanel == BodyPanel.CURSOR_EDIT) {
+                uiHandler.removeCallbacks(cursorPreviewFallbackRunnable)
+                uiHandler.postDelayed(cursorPreviewFallbackRunnable, 40L)
+            }
         }
-        currentInputConnection?.commitText(latest.text, 1)
-        if (activePanel == BodyPanel.CURSOR_EDIT) {
-            uiHandler.postDelayed({ refreshCursorPreview() }, 35L)
+        if (decoyClipboardGuard && !isSensitiveLocked && !isPasswordLocked) {
+            safeExecute(auxExecutor) {
+                if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+                EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
+                    applicationContext,
+                    skipCapture = isSensitiveLocked || isPasswordLocked
+                )
+            }
         }
     }
 
@@ -2652,7 +2663,8 @@ class PureInputMethodService : InputMethodService() {
                 isCursorSelectMode = false
                 updateSelectAllCutBtnStyle()
                 updateCursorSelectBtnStyle()
-                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
+                uiHandler.removeCallbacks(cursorPreviewFallbackRunnable)
+                uiHandler.postDelayed(cursorPreviewFallbackRunnable, 35L)
             } else {
                 val wholeFallback = isSelectAllCutReady
                 performSafeCopyOrCut(isCut = true, allowWholeFallback = wholeFallback)
@@ -2662,7 +2674,6 @@ class PureInputMethodService : InputMethodService() {
                 CursorController.resetAnchor()
                 updateSelectAllCutBtnStyle()
                 updateCursorSelectBtnStyle()
-                uiHandler.postDelayed({ refreshCursorPreview() }, 30L)
             }
         }
         cursorPrimaryBtns.add(upBtn)
@@ -2694,8 +2705,7 @@ class PureInputMethodService : InputMethodService() {
             isSelectAllCutReady = false
             if (!isCursorSelectMode) {
                 isCursorSelectMode = true
-                CursorController.captureAnchor(currentInputConnection)
-                hasActiveTextSelection = CursorController.hasActiveSelection(currentInputConnection)
+                hasActiveTextSelection = CursorController.captureAnchorAndCheckSelection(currentInputConnection)
             } else {
                 isCursorSelectMode = false
                 CursorController.collapseSelection(currentInputConnection)
@@ -2703,7 +2713,6 @@ class PureInputMethodService : InputMethodService() {
             }
             updateSelectAllCutBtnStyle()
             updateCursorSelectBtnStyle()
-            refreshCursorPreview()
         }
 
         val rightBtn = makeCompactCursorBtn("→", 16f, false, onClick = null)
@@ -2718,7 +2727,6 @@ class PureInputMethodService : InputMethodService() {
             CursorController.resetAnchor()
             updateSelectAllCutBtnStyle()
             updateCursorSelectBtnStyle()
-            uiHandler.postDelayed({ refreshCursorPreview() }, 25L)
         }
         cursorFuncBtns.add(safeCopyBtn)
         cursorPrimaryBtns.addAll(listOf(leftBtn, rightBtn))
@@ -2856,18 +2864,23 @@ class PureInputMethodService : InputMethodService() {
         )
     }
 
-    private fun refreshCursorPreview() {
+    private fun refreshCursorPreview(forceSnapshot: Boolean = false) {
         if (activePanel != BodyPanel.CURSOR_EDIT) return
-        // 保留实时插入点读取功能（仅移除光标面板顶部的预览条界面），供手写滑控与精准选区使用
-        val snap = CursorController.readSnapshot(currentInputConnection)
-        hasActiveTextSelection = if (isSelectAllCutReady) {
-            true
-        } else {
-            snap.selectedLen > 0 || CursorController.hasPendingSelection()
-        }
-        updateSelectAllCutBtnStyle()
+        // 仅在滑控画布开启或显式需要兜底快照时才跨进程读取全文，彻底消除方向键连按/选字卡顿
         if (isGestureSlideActive) {
             updateGesturePadPreview()
+            return
+        }
+        if (forceSnapshot) {
+            val snap = CursorController.readSnapshot(currentInputConnection)
+            hasActiveTextSelection = if (isSelectAllCutReady) {
+                true
+            } else {
+                snap.selectedLen > 0 || CursorController.hasPendingSelection()
+            }
+            updateSelectAllCutBtnStyle()
+        } else if (!isSelectAllCutReady) {
+            updateSelectAllCutBtnStyle()
         }
     }
 
@@ -2891,12 +2904,12 @@ class PureInputMethodService : InputMethodService() {
             hasActiveTextSelection = isCursorSelectMode && CursorController.hasPendingSelection()
         }
         updateSelectAllCutBtnStyle()
-        uiHandler.postDelayed({ refreshCursorPreview() }, 25L)
     }
 
     private fun stopCursorRepeat() {
         repeatCursorAction = CursorAction.NONE
         uiHandler.removeCallbacks(cursorRepeatRunnable)
+        uiHandler.removeCallbacks(cursorPreviewFallbackRunnable)
         uiHandler.removeCallbacks(gestureLongPressRunnable)
         deactivateCursorGesturePad()
     }
@@ -2911,8 +2924,8 @@ class PureInputMethodService : InputMethodService() {
                     repeatCursorAction = action
                     executeCursorAction(action)
                     val initialDelay = when (action) {
-                        CursorAction.UP, CursorAction.DOWN -> 420L
-                        else -> 280L
+                        CursorAction.UP, CursorAction.DOWN -> 250L
+                        else -> 240L
                     }
                     uiHandler.postDelayed(cursorRepeatRunnable, initialDelay)
                     true
@@ -2920,7 +2933,7 @@ class PureInputMethodService : InputMethodService() {
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     view.isPressed = false
                     stopCursorRepeat()
-                    refreshCursorPreview()
+                    uiHandler.postDelayed(cursorPreviewFallbackRunnable, 35L)
                     true
                 }
                 else -> false
@@ -3979,23 +3992,39 @@ class PureInputMethodService : InputMethodService() {
             performSafeCopyOrCut(isCut = true)
         }
         clipDecoyNowBtn = makeCompactPill("占位", currentTheme.keyNormalBg, currentTheme.keyText, 24) {
-            val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
-            flashStatus("系统剪贴板已伪装为: $decoy", currentTheme.statusWarnText)
+            safeExecute(auxExecutor) {
+                val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(applicationContext)
+                uiHandler.post {
+                    if (!isServiceDestroyed) {
+                        flashStatus("系统剪贴板已伪装为: $decoy", currentTheme.statusWarnText)
+                    }
+                }
+            }
         }
         clipGuardToggleBtn = makeCompactPill("护盾开", currentTheme.accentBg, currentTheme.accentText, 24) {
             decoyClipboardGuard = !decoyClipboardGuard
+            val newGuard = decoyClipboardGuard
             val cur = CryptoStore.loadSettings(this)
-            CryptoStore.saveSettings(this, cur.copy(decoyClipboardGuard = decoyClipboardGuard))
+            val updated = cur.copy(decoyClipboardGuard = newGuard)
+            CryptoStore.updateSettingsCache(updated)
+            safeExecute(auxExecutor) { CryptoStore.saveSettings(applicationContext, updated) }
             updateClipboardGuardBtn()
-            if (decoyClipboardGuard) {
-                val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(this)
-                flashStatus("已开启虚假读取保护 · 系统板=$decoy", currentTheme.statusNormalText)
+            if (newGuard) {
+                safeExecute(auxExecutor) {
+                    val decoy = EncryptedClipboardManager.writeDecoyToSystemClipboard(applicationContext)
+                    uiHandler.post {
+                        if (!isServiceDestroyed) {
+                            flashStatus("已开启虚假读取保护 · 系统板=$decoy", currentTheme.statusNormalText)
+                        }
+                    }
+                }
             } else {
                 flashStatus("已关闭自动拦截伪装", currentTheme.statusWarnText)
             }
         }
         clipClearUnpinnedBtn = makeCompactPill("清空", currentTheme.funcKeyBg, currentTheme.funcKeyText, 24) {
-            EncryptedClipboardManager.clearUnpinned(this)
+            val snap = EncryptedClipboardManager.clearUnpinnedMemoryImmediate(this)
+            safeExecute(auxExecutor) { EncryptedClipboardManager.persistHistoryToDisk(applicationContext, snap) }
             renderClipboardVaultList()
         }
 
@@ -4142,12 +4171,15 @@ class PureInputMethodService : InputMethodService() {
             return
         }
 
-        EncryptedClipboardManager.saveToVault(
+        val vaultSnapshot = EncryptedClipboardManager.saveToVaultMemoryImmediate(
             context = this,
             realText = captured,
-            source = if (isCut) "安全剪切" else "安全复制",
-            writeDecoyToSystem = true
+            source = if (isCut) "安全剪切" else "安全复制"
         )
+        safeExecute(auxExecutor) {
+            EncryptedClipboardManager.persistHistoryToDisk(applicationContext, vaultSnapshot)
+            EncryptedClipboardManager.writeDecoyToSystemClipboard(applicationContext)
+        }
         if (isCut) {
             if (hadSelection) {
                 if (fallbackRange != null) {
@@ -4205,7 +4237,8 @@ class PureInputMethodService : InputMethodService() {
                 currentInputConnection?.commitText(item.text, 1)
             }
             setOnLongClickListener {
-                EncryptedClipboardManager.togglePin(this@PureInputMethodService, item.id)
+                val snap = EncryptedClipboardManager.togglePinMemoryImmediate(this@PureInputMethodService, item.id)
+                safeExecute(auxExecutor) { EncryptedClipboardManager.persistHistoryToDisk(applicationContext, snap) }
                 renderClipboardVaultList()
                 true
             }
@@ -4268,7 +4301,8 @@ class PureInputMethodService : InputMethodService() {
                 dp(18)
             ).apply { marginEnd = dp(4) }
             setOnClickListener {
-                EncryptedClipboardManager.togglePin(this@PureInputMethodService, item.id)
+                val snap = EncryptedClipboardManager.togglePinMemoryImmediate(this@PureInputMethodService, item.id)
+                safeExecute(auxExecutor) { EncryptedClipboardManager.persistHistoryToDisk(applicationContext, snap) }
                 renderClipboardVaultList()
             }
         }
@@ -4283,7 +4317,8 @@ class PureInputMethodService : InputMethodService() {
             setPadding(dp(5), dp(1), dp(5), dp(1))
             layoutParams = LinearLayout.LayoutParams(dp(20), dp(18))
             setOnClickListener {
-                EncryptedClipboardManager.deleteItem(this@PureInputMethodService, item.id)
+                val snap = EncryptedClipboardManager.deleteItemMemoryImmediate(this@PureInputMethodService, item.id)
+                safeExecute(auxExecutor) { EncryptedClipboardManager.persistHistoryToDisk(applicationContext, snap) }
                 renderClipboardVaultList()
             }
         }
@@ -4487,15 +4522,15 @@ class PureInputMethodService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        val symBtn = makeNumpadCell("符", 15f, true, isVerticalWeighted = false, weight = 0.85f) {
-            showBodyPanel(BodyPanel.SYMBOL)
-        }
-        numpadFuncBtns.add(symBtn)
-
-        val returnBtn = makeNumpadCell("返回", 15f, true, isVerticalWeighted = false, weight = 1.05f) {
+        val returnBtn = makeNumpadCell("返回", 15f, true, isVerticalWeighted = false, weight = 0.85f) {
             showBodyPanel(BodyPanel.QWERTY)
         }
         numpadFuncBtns.add(returnBtn)
+
+        val symBtn = makeNumpadCell("符", 15f, true, isVerticalWeighted = false, weight = 1.05f) {
+            showBodyPanel(BodyPanel.SYMBOL)
+        }
+        numpadFuncBtns.add(symBtn)
 
         val zeroBtn = makeNumpadCell("0", 21f, false, isVerticalWeighted = false, weight = 1.05f) {
             commitCharOrEmojiSearch("0")
@@ -4511,8 +4546,8 @@ class PureInputMethodService : InputMethodService() {
             handleEnterKey()
         }
 
-        bottomRow.addView(symBtn)
         bottomRow.addView(returnBtn)
+        bottomRow.addView(symBtn)
         bottomRow.addView(zeroBtn)
         bottomRow.addView(spaceNumBtn)
         bottomRow.addView(numpadEnterBtn)
@@ -5286,7 +5321,7 @@ class PureInputMethodService : InputMethodService() {
                 return@makeKeyButton
             }
             val ch = if (isChineseMode) "，" else ","
-            commitFirstOrRaw()
+            flushComposingBeforePunctuation()
             currentInputConnection?.commitText(ch, 1)
             lastCommittedWord = null
             sessionCommittedPrefix = ""
@@ -5301,7 +5336,7 @@ class PureInputMethodService : InputMethodService() {
                 return@makeKeyButton
             }
             val ch = if (isChineseMode) "。" else "."
-            commitFirstOrRaw()
+            flushComposingBeforePunctuation()
             currentInputConnection?.commitText(ch, 1)
             lastCommittedWord = null
             sessionCommittedPrefix = ""
@@ -6420,6 +6455,8 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun resetComposing(commitRaw: Boolean) {
+        pinyinQueryGen.incrementAndGet()
+        lastComposingSetMs = 0L
         if (composingPinyin.isNotEmpty()) {
             if (commitRaw) {
                 currentInputConnection?.commitText(composingPinyin.toString(), 1)
@@ -6437,6 +6474,37 @@ class PureInputMethodService : InputMethodService() {
         expandedSelectedSyllable = null
         if (::statusView.isInitialized && !isEmojiSearchMode) {
             refreshStatusBar()
+        }
+    }
+
+    /**
+     * 在输入中文/英文标点前完整结束当前拼音组合态并作废在途查库，
+     * 防止输错词或仅部分匹配时残留字母与标点冲突、或过期查库回调把字母弹回候选栏。
+     */
+    private fun flushComposingBeforePunctuation() {
+        pinyinQueryGen.incrementAndGet()
+        lastComposingSetMs = 0L
+        if (composingPinyin.isEmpty()) return
+        val ic = currentInputConnection
+        val raw = composingPinyin.toString()
+        val first = activePinyinCandidates.firstOrNull()
+        val commitText = when {
+            first != null && first.consumedLen >= raw.length -> maybeConvertOutputText(first.text)
+            first != null && first.consumedLen > 0 -> maybeConvertOutputText(first.text) + raw.substring(first.consumedLen)
+            else -> raw
+        }
+        ic?.commitText(commitText, 1)
+        ic?.finishComposingText()
+        composingPinyin.clear()
+        composingCursorPos = 0
+        sessionCommittedPrefix = ""
+        sessionAutoPhraseRaw = ""
+        sessionAutoPhraseSegCount = 0
+        activePinyinCandidates = emptyList()
+        expandedCandidates = emptyList()
+        expandedSelectedSyllable = null
+        if (activePanel == BodyPanel.PINYIN_EXPANDED) {
+            showBodyPanel(BodyPanel.QWERTY)
         }
     }
 
