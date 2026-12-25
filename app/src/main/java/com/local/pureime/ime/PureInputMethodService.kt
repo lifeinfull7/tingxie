@@ -162,12 +162,12 @@ class PureInputMethodService : InputMethodService() {
     // 系统剪贴板虚假读取保护监听器
     private var clipboardManager: ClipboardManager? = null
     private val systemClipListener = ClipboardManager.OnPrimaryClipChangedListener {
-        if (isServiceDestroyed || !decoyClipboardGuard || isSensitiveLocked || isPasswordLocked) return@OnPrimaryClipChangedListener
+        if (isServiceDestroyed || !decoyClipboardGuard || isPasswordLocked || isVoiceLocked) return@OnPrimaryClipChangedListener
         safeExecute(auxExecutor) {
-            if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+            if (isPasswordLocked || isVoiceLocked) return@safeExecute
             val intercepted = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
                 applicationContext,
-                skipCapture = isSensitiveLocked || isPasswordLocked
+                skipCapture = isPasswordLocked || isVoiceLocked
             )
             if (intercepted) {
                 uiHandler.post {
@@ -741,12 +741,12 @@ class PureInputMethodService : InputMethodService() {
         }
 
         val preEval = SensitiveDetector.evaluate(info, CryptoStore.loadBlacklist(this))
-        if (decoyClipboardGuard && !preEval.isSensitive && !preEval.isPassword && !isSensitiveLocked && !isPasswordLocked) {
+        val skipPreClip = preEval.isPassword || preEval.isVoiceLocked
+        if (decoyClipboardGuard && !skipPreClip) {
             safeExecute(auxExecutor) {
-                if (isSensitiveLocked || isPasswordLocked) return@safeExecute
                 val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
                     applicationContext,
-                    skipCapture = isSensitiveLocked || isPasswordLocked
+                    skipCapture = skipPreClip
                 )
                 if (caught) {
                     uiHandler.post {
@@ -2549,12 +2549,12 @@ class PureInputMethodService : InputMethodService() {
                 uiHandler.postDelayed(cursorPreviewFallbackRunnable, 40L)
             }
         }
-        if (decoyClipboardGuard && !isSensitiveLocked && !isPasswordLocked) {
+        if (decoyClipboardGuard && !isPasswordLocked && !isVoiceLocked) {
             safeExecute(auxExecutor) {
-                if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+                if (isPasswordLocked || isVoiceLocked) return@safeExecute
                 EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
                     applicationContext,
-                    skipCapture = isSensitiveLocked || isPasswordLocked
+                    skipCapture = isPasswordLocked || isVoiceLocked
                 )
             }
         }
@@ -4237,7 +4237,7 @@ class PureInputMethodService : InputMethodService() {
                 currentInputConnection?.commitText(item.text, 1)
             }
             setOnLongClickListener {
-                val snap = EncryptedClipboardManager.togglePinMemoryImmediate(this@PureInputMethodService, item.id)
+                val snap = EncryptedClipboardManager.togglePinMemoryImmediate(this@PureInputMethodService, item.id, item.text)
                 safeExecute(auxExecutor) { EncryptedClipboardManager.persistHistoryToDisk(applicationContext, snap) }
                 renderClipboardVaultList()
                 true
@@ -4301,7 +4301,7 @@ class PureInputMethodService : InputMethodService() {
                 dp(18)
             ).apply { marginEnd = dp(4) }
             setOnClickListener {
-                val snap = EncryptedClipboardManager.togglePinMemoryImmediate(this@PureInputMethodService, item.id)
+                val snap = EncryptedClipboardManager.togglePinMemoryImmediate(this@PureInputMethodService, item.id, item.text)
                 safeExecute(auxExecutor) { EncryptedClipboardManager.persistHistoryToDisk(applicationContext, snap) }
                 renderClipboardVaultList()
             }
@@ -4377,12 +4377,12 @@ class PureInputMethodService : InputMethodService() {
         val t = currentTheme
 
         // 先立即渲染本地加密库首帧（零阻塞防闪动），同时后台异步检查系统板是否有外部新复制（密码框/敏感态自动屏蔽）
-        if (decoyClipboardGuard && !isSensitiveLocked && !isPasswordLocked) {
+        if (decoyClipboardGuard && !isPasswordLocked && !isVoiceLocked) {
             safeExecute(auxExecutor) {
-                if (isSensitiveLocked || isPasswordLocked) return@safeExecute
+                if (isPasswordLocked || isVoiceLocked) return@safeExecute
                 val caught = EncryptedClipboardManager.interceptSystemClipboardIfNeeded(
                     applicationContext,
-                    skipCapture = isSensitiveLocked || isPasswordLocked
+                    skipCapture = isPasswordLocked || isVoiceLocked
                 )
                 if (caught) {
                     uiHandler.post {

@@ -83,7 +83,7 @@ class MainActivity : Activity() {
         scrollRoot.addView(root)
 
         titleView = TextView(this).apply {
-            text = "秒写输入法 · 离线全功能版 v1.0.34"
+            text = "秒写输入法 · 离线全功能版 v1.0.35"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor(currentTheme.keyText))
@@ -661,7 +661,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.33 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.34 一致，直接覆盖升级免卸载")
         }
     }
 

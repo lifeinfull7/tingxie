@@ -36,8 +36,7 @@ object EncryptedClipboardManager {
     private val diskWriteLock = Any()
     @Volatile
     private var cachedHistory: List<VaultClipItem>? = null
-    @Volatile
-    private var lastWriteTimestamp = 0L
+    private var lastAssignedId = 0L
 
     fun generateRandomDecoy(context: Context): String {
         val custom = CryptoStore.loadSettings(context).customDecoyText.trim()
@@ -79,7 +78,6 @@ object EncryptedClipboardManager {
                 val first = recentDecoys.firstOrNull()
                 if (first != null) recentDecoys.remove(first)
             }
-            lastWriteTimestamp = System.currentTimeMillis()
             val clip = ClipData.newPlainText("placeholder", decoy)
             clip.description.extras = PersistableBundle().apply {
                 putBoolean(EXTRA_IS_SENSITIVE, true)
@@ -88,6 +86,36 @@ object EncryptedClipboardManager {
         } catch (_: Exception) {
         }
         return decoy
+    }
+
+    private fun nextUniqueIdLocked(existing: List<VaultClipItem>): Long {
+        var maxId = lastAssignedId
+        for (it in existing) {
+            if (it.id > maxId) maxId = it.id
+        }
+        val now = System.currentTimeMillis()
+        val next = if (now > maxId) now else maxId + 1L
+        lastAssignedId = next
+        return next
+    }
+
+    private fun repairDuplicateIdsLocked(items: List<VaultClipItem>): Pair<List<VaultClipItem>, Boolean> {
+        var maxId = maxOf(lastAssignedId, items.maxOfOrNull { it.id } ?: 0L)
+        val seenIds = HashSet<Long>(items.size)
+        var repaired = false
+        val out = ArrayList<VaultClipItem>(items.size)
+        for (item in items) {
+            if (item.id <= 0L || !seenIds.add(item.id)) {
+                maxId++
+                seenIds.add(maxId)
+                out.add(item.copy(id = maxId))
+                repaired = true
+            } else {
+                out.add(item)
+            }
+        }
+        lastAssignedId = maxId
+        return out to repaired
     }
 
     private fun normalizeHistory(items: List<VaultClipItem>): List<VaultClipItem> {
@@ -99,6 +127,7 @@ object EncryptedClipboardManager {
 
     /**
      * 立即在内存中插入剪贴板条目并返回最新快照（<0.1ms，供主线程复制/剪切零卡顿响应）。
+     * 使用严格递增唯一 ID，避免同毫秒或旧数据 ID 冲突导致置顶联动两条记录。
      */
     fun saveToVaultMemoryImmediate(
         context: Context,
@@ -107,15 +136,16 @@ object EncryptedClipboardManager {
     ): List<VaultClipItem> {
         if (realText.isEmpty()) return loadHistory(context)
         synchronized(this) {
-            val list = loadHistory(context).toMutableList()
+            val list = loadHistoryLocked(context).first.toMutableList()
             val existing = list.firstOrNull { it.text == realText }
             val keepPinned = existing?.pinned ?: false
             list.removeAll { it.text == realText }
             val now = System.currentTimeMillis()
+            val uniqueId = nextUniqueIdLocked(list)
             list.add(
                 0,
                 VaultClipItem(
-                    id = now,
+                    id = uniqueId,
                     text = realText,
                     timestamp = now,
                     pinned = keepPinned,
@@ -126,10 +156,13 @@ object EncryptedClipboardManager {
         }
     }
 
+    /**
+     * 始终写入锁内的最新内存快照 cachedHistory，避免清空与新复制并发时旧的空快照覆盖新内容。
+     */
     fun persistHistoryToDisk(context: Context, snapshot: List<VaultClipItem>? = null) {
-        val toSave = snapshot ?: cachedHistory ?: return
         synchronized(diskWriteLock) {
-            writeListToDisk(context, toSave)
+            val latest = synchronized(this) { cachedHistory ?: snapshot } ?: return
+            writeListToDisk(context, latest)
         }
     }
 
@@ -158,8 +191,6 @@ object EncryptedClipboardManager {
         if (skipCapture) return false
         val settings = CryptoStore.loadSettings(context)
         if (!settings.decoyClipboardGuard) return false
-        if (System.currentTimeMillis() - lastWriteTimestamp < 300L) return false
-
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             ?: return false
         return try {
@@ -188,42 +219,64 @@ object EncryptedClipboardManager {
         return loadHistory(context).maxByOrNull { it.timestamp }
     }
 
-    fun loadHistory(context: Context): List<VaultClipItem> {
-        cachedHistory?.let { return it }
-        synchronized(this) {
-            cachedHistory?.let { return it }
-            val json = CryptoStore.readAndDecryptBlob(context, FILE_REAL_CLIPBOARD)
-                ?: return emptyList<VaultClipItem>().also { cachedHistory = it }
-            val loaded = try {
-                val arr = JSONArray(json)
-                val result = ArrayList<VaultClipItem>(arr.length())
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val text = obj.optString("text", "")
-                    if (text.isEmpty()) continue
-                    result.add(
-                        VaultClipItem(
-                            id = obj.optLong("id", i.toLong()),
-                            text = text,
-                            timestamp = obj.optLong("ts", 0L),
-                            pinned = obj.optBoolean("pinned", false),
-                            source = obj.optString("src", "安全复制")
-                        )
+    private fun loadHistoryLocked(context: Context): Pair<List<VaultClipItem>, Boolean> {
+        cachedHistory?.let { return it to false }
+        val json = CryptoStore.readAndDecryptBlob(context, FILE_REAL_CLIPBOARD)
+            ?: return emptyList<VaultClipItem>().also { cachedHistory = it } to false
+        var repairedOnDisk = false
+        val parsed = try {
+            val arr = JSONArray(json)
+            val result = ArrayList<VaultClipItem>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val text = obj.optString("text", "")
+                if (text.isEmpty()) continue
+                result.add(
+                    VaultClipItem(
+                        id = obj.optLong("id", 0L),
+                        text = text,
+                        timestamp = obj.optLong("ts", 0L),
+                        pinned = obj.optBoolean("pinned", false),
+                        source = obj.optString("src", "安全复制")
                     )
-                }
-                normalizeHistory(result)
-            } catch (_: Exception) {
-                emptyList()
+                )
             }
-            cachedHistory = loaded
-            return loaded
+            val (uniqueItems, repaired) = repairDuplicateIdsLocked(result)
+            repairedOnDisk = repaired
+            normalizeHistory(uniqueItems)
+        } catch (_: Exception) {
+            emptyList()
         }
+        cachedHistory = parsed
+        return parsed to repairedOnDisk
     }
 
-    fun togglePinMemoryImmediate(context: Context, id: Long): List<VaultClipItem> {
+    fun loadHistory(context: Context): List<VaultClipItem> {
+        cachedHistory?.let { return it }
+        val (loaded, repairedOnDisk) = synchronized(this) {
+            loadHistoryLocked(context)
+        }
+        if (repairedOnDisk) {
+            persistHistoryToDisk(context, loaded)
+        }
+        return loaded
+    }
+
+    fun togglePinMemoryImmediate(
+        context: Context,
+        id: Long,
+        targetText: String? = null
+    ): List<VaultClipItem> {
         synchronized(this) {
-            val updated = normalizeHistory(loadHistory(context).map { item ->
-                if (item.id == id) item.copy(pinned = !item.pinned) else item
+            var toggled = false
+            val updated = normalizeHistory(loadHistoryLocked(context).first.map { item ->
+                val matched = !toggled && item.id == id && (targetText == null || item.text == targetText)
+                if (matched) {
+                    toggled = true
+                    item.copy(pinned = !item.pinned)
+                } else {
+                    item
+                }
             })
             cachedHistory = updated
             return updated
@@ -232,7 +285,7 @@ object EncryptedClipboardManager {
 
     fun deleteItemMemoryImmediate(context: Context, id: Long): List<VaultClipItem> {
         synchronized(this) {
-            val updated = normalizeHistory(loadHistory(context).filterNot { it.id == id })
+            val updated = normalizeHistory(loadHistoryLocked(context).first.filterNot { it.id == id })
             cachedHistory = updated
             return updated
         }
@@ -240,14 +293,14 @@ object EncryptedClipboardManager {
 
     fun clearUnpinnedMemoryImmediate(context: Context): List<VaultClipItem> {
         synchronized(this) {
-            val kept = normalizeHistory(loadHistory(context).filter { it.pinned })
+            val kept = normalizeHistory(loadHistoryLocked(context).first.filter { it.pinned })
             cachedHistory = kept
             return kept
         }
     }
 
-    fun togglePin(context: Context, id: Long) {
-        persistHistoryToDisk(context, togglePinMemoryImmediate(context, id))
+    fun togglePin(context: Context, id: Long, targetText: String? = null) {
+        persistHistoryToDisk(context, togglePinMemoryImmediate(context, id, targetText))
     }
 
     fun deleteItem(context: Context, id: Long) {
