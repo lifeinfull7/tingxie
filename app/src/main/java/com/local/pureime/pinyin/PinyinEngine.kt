@@ -32,6 +32,8 @@ class PinyinEngine(private val context: Context) {
 
     // 高速 LRU 查询缓存：避免连续退格/重复输入反复查库，降低 CPU 占用与耗电
     private val queryCache = LruCache<String, List<PinyinCandidate>>(160)
+    private val charPinyinCache = LruCache<Char, Set<String>>(2048)
+    private val wordFreqCache = LruCache<String, Long>(2048)
 
     companion object {
         private val VALID_SYLLABLES: Set<String> = hashSetOf(
@@ -178,6 +180,114 @@ class PinyinEngine(private val context: Context) {
         synchronized(queryCache) {
             queryCache.evictAll()
         }
+    }
+
+    /**
+     * 供离线语音 CSC 纠错做同音/近音门控：返回单字全部常见无声调拼音集合（带 LRU 缓存）。
+     */
+    fun lookupCharPinyins(ch: Char): Set<String> {
+        synchronized(charPinyinCache) {
+            charPinyinCache.get(ch)?.let { return it }
+        }
+        val result = HashSet<String>(4)
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return emptySet()
+            val database = db ?: return emptySet()
+            try {
+                database.rawQuery(
+                    "SELECT full_py FROM words WHERE word = ? AND length(word) = 1 ORDER BY freq DESC LIMIT 6",
+                    arrayOf(ch.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        val py = c.getString(0)
+                        if (!py.isNullOrEmpty()) result.add(py)
+                    }
+                }
+            } catch (_: Exception) {
+                return emptySet()
+            }
+        }
+        val immutable = if (result.isEmpty()) emptySet() else result.toSet()
+        synchronized(charPinyinCache) {
+            charPinyinCache.put(ch, immutable)
+        }
+        return immutable
+    }
+
+    /**
+     * 供离线语音二遍纠错判断候选词词频（0 表示未收录，带 LRU 缓存）。
+     */
+    fun lookupWordFreq(word: String): Long {
+        if (word.isEmpty()) return 0L
+        synchronized(wordFreqCache) {
+            wordFreqCache.get(word)?.let { return it }
+        }
+        var freq = 0L
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return 0L
+            val database = db ?: return 0L
+            try {
+                database.rawQuery(
+                    "SELECT freq FROM words WHERE word = ? ORDER BY freq DESC LIMIT 1",
+                    arrayOf(word)
+                ).use { c ->
+                    if (c.moveToFirst()) freq = c.getLong(0)
+                }
+            } catch (_: Exception) {
+                return 0L
+            }
+        }
+        synchronized(wordFreqCache) {
+            wordFreqCache.put(word, freq)
+        }
+        return freq
+    }
+
+    /**
+     * 查询某段拼音对应的高频双字/多字同音词候选（供 N-gram 兜底纠错使用）。
+     */
+    fun lookupWordsByPinyin(fullPy: String, limit: Int = 8): List<Pair<String, Long>> {
+        if (fullPy.isEmpty()) return emptyList()
+        val out = ArrayList<Pair<String, Long>>(limit)
+        synchronized(dbLock) {
+            if (closed || !ensureOpenLocked()) return emptyList()
+            val database = db ?: return emptyList()
+            try {
+                database.rawQuery(
+                    "SELECT word, freq FROM words WHERE full_py = ? ORDER BY freq DESC LIMIT ?",
+                    arrayOf(fullPy, limit.toString())
+                ).use { c ->
+                    while (c.moveToNext()) {
+                        out.add(c.getString(0) to c.getLong(1))
+                    }
+                }
+            } catch (_: Exception) {
+                return emptyList()
+            }
+        }
+        return out
+    }
+
+    /**
+     * 检查目标词是否命中用户手动添加的自定义词库（避免二遍纠错误改专有名词/自定义词）。
+     */
+    fun isCustomDictWord(word: String): Boolean {
+        val list = userDictCache
+        if (list.isEmpty()) return false
+        for (e in list) {
+            if (e.isCustom && e.word == word) return true
+        }
+        return false
+    }
+
+    fun getCustomDictWords(): Set<String> {
+        val list = userDictCache
+        if (list.isEmpty()) return emptySet()
+        val out = HashSet<String>()
+        for (e in list) {
+            if (e.isCustom && e.word.length >= 2) out.add(e.word)
+        }
+        return out
     }
 
     fun countWords(): Int {

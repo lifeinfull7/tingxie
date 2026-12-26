@@ -133,7 +133,9 @@ object CryptoStore {
         val transSrcLang: String = "zh-CN",
         val transDstLang: String = "en",
         val toolbarIds: List<String> = ToolbarCatalog.DEFAULT_IDS,
-        val traditionalInput: Boolean = false
+        val traditionalInput: Boolean = false,
+        val enableVoiceCscCorrection: Boolean = true,
+        val voiceCscLiveUnderline: Boolean = true
     )
 
     fun loadSettings(context: Context): ImeSettings {
@@ -161,7 +163,9 @@ object CryptoStore {
                 transSrcLang = obj.optString("transSrcLang", "zh-CN"),
                 transDstLang = obj.optString("transDstLang", "en"),
                 toolbarIds = parsedToolbar,
-                traditionalInput = obj.optBoolean("traditionalInput", false)
+                traditionalInput = obj.optBoolean("traditionalInput", false),
+                enableVoiceCscCorrection = obj.optBoolean("enableVoiceCscCorrection", true),
+                voiceCscLiveUnderline = obj.optBoolean("voiceCscLiveUnderline", true)
             ).also { cachedSettings = it }
         } catch (_: Exception) {
             ImeSettings().also { cachedSettings = it }
@@ -186,6 +190,8 @@ object CryptoStore {
             put("transDstLang", settings.transDstLang)
             put("toolbarIds", tbArr)
             put("traditionalInput", settings.traditionalInput)
+            put("enableVoiceCscCorrection", settings.enableVoiceCscCorrection)
+            put("voiceCscLiveUnderline", settings.voiceCscLiveUnderline)
         }
         encryptAndWriteBlob(context, FILE_SETTINGS, obj.toString())
     }

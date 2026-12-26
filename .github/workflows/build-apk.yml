@@ -71,6 +71,32 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/fetch_asr.py
 
+      - name: Fetch & Export Offline MacBERT4CSC INT8 ONNX Model + ORT Android AAR
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/fetch_csc.py
+
+      - name: Verify Bundled CSC ONNX Model & Deduplicated Native Libraries
+        run: |
+          python3 - << 'PY'
+          import os, zipfile
+          m = "app/src/main/assets/csc/csc_model.int8.onnx"
+          v = "app/src/main/assets/csc/vocab.txt"
+          assert os.path.exists(m) and os.path.getsize(m) > 50 * 1024 * 1024, f"Missing/small CSC model: {m}"
+          assert os.path.exists(v) and os.path.getsize(v) > 50 * 1024, f"Missing/small CSC vocab: {v}"
+          assert os.path.exists("app/libs/onnxruntime-android.aar"), "Missing onnxruntime-android.aar!"
+          seen = {}
+          for fn in sorted(os.listdir("app/libs")):
+              if not fn.endswith(".aar"):
+                  continue
+              with zipfile.ZipFile(os.path.join("app/libs", fn), "r") as zf:
+                  for n in zf.namelist():
+                      if n.startswith("jni/") and n.endswith(".so"):
+                          assert n not in seen, f"Duplicate {n} in {seen[n]} and {fn}!"
+                          seen[n] = fn
+          print(f"OK: CSC ONNX={os.path.getsize(m)/1024/1024:.2f} MB, vocab={os.path.getsize(v)/1024:.1f} KB, unique .so={len(seen)}")
+          PY
+
       - name: Verify Zero Network Permissions in Manifest
         run: |
           if grep -E "INTERNET|ACCESS_NETWORK_STATE|ACCESS_WIFI_STATE" app/src/main/AndroidManifest.xml | grep -v "<!--"; then
@@ -90,6 +116,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MiaoxieIME-v1.0.35-arm64-apk
+          name: MiaoxieIME-v1.0.36-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

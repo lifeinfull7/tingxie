@@ -40,6 +40,7 @@ import android.widget.ListView
 import android.widget.ScrollView
 import android.widget.TextView
 import com.local.pureime.R
+import com.local.pureime.asr.CscOnnxEngine
 import com.local.pureime.asr.SherpaSenseVoiceEngine
 import com.local.pureime.asr.VoiceRecorder
 import com.local.pureime.emoji.EmojiEngine
@@ -129,6 +130,7 @@ class PureInputMethodService : InputMethodService() {
     private val voiceExecutor = Executors.newSingleThreadExecutor()
     private val pinyinQueryGen = AtomicLong(0L)
     private val predictQueryGen = AtomicLong(0L)
+    private val asrCorrectionGen = AtomicLong(0L)
     @Volatile
     private var isServiceDestroyed: Boolean = false
 
@@ -152,6 +154,7 @@ class PureInputMethodService : InputMethodService() {
     private lateinit var emojiEngine: EmojiEngine
     private lateinit var translator: OfflineTranslator
     private lateinit var asrEngine: SherpaSenseVoiceEngine
+    private lateinit var cscEngine: CscOnnxEngine
     private val voiceRecorder = VoiceRecorder()
 
     private var currentTheme: KeyboardTheme = KeyboardTheme.ALL[0]
@@ -425,7 +428,11 @@ class PureInputMethodService : InputMethodService() {
     private var sensitiveReason = ""
     private var isTranscribing = false
     private var voiceAutoStopOnSilence = false
+    private var enableVoiceCscCorrection = true
+    private var voiceCscLiveUnderline = true
     private var decoyClipboardGuard = true
+    private var pendingAsrDraft: String? = null
+    private var lastAsrComposingSetMs = 0L
 
     private val composingPinyin = StringBuilder()
     private var composingCursorPos = 0
@@ -472,8 +479,9 @@ class PureInputMethodService : InputMethodService() {
 
     private val idleReleaseRunnable = Runnable {
         safeExecute(voiceExecutor) {
-            if (!voiceRecorder.isActive() && !isTranscribing) {
+            if (!voiceRecorder.isActive() && !isTranscribing && pendingAsrDraft == null) {
                 asrEngine.release()
+                cscEngine.release()
             }
         }
     }
@@ -552,9 +560,12 @@ class PureInputMethodService : InputMethodService() {
         emojiEngine = EmojiEngine(applicationContext)
         translator = OfflineTranslator(applicationContext)
         asrEngine = SherpaSenseVoiceEngine(applicationContext)
+        cscEngine = CscOnnxEngine(applicationContext)
 
         val settings = CryptoStore.loadSettings(applicationContext)
         voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
+        enableVoiceCscCorrection = settings.enableVoiceCscCorrection
+        voiceCscLiveUnderline = settings.voiceCscLiveUnderline
         decoyClipboardGuard = settings.decoyClipboardGuard
         currentTheme = KeyboardTheme.byId(settings.themeId)
         restoreTranslatePairState(settings.transSrcLang, settings.transDstLang)
@@ -725,6 +736,8 @@ class PureInputMethodService : InputMethodService() {
 
         val settings = CryptoStore.loadSettings(this)
         voiceAutoStopOnSilence = settings.voiceAutoStopOnSilence
+        enableVoiceCscCorrection = settings.enableVoiceCscCorrection
+        voiceCscLiveUnderline = settings.voiceCscLiveUnderline
         decoyClipboardGuard = settings.decoyClipboardGuard
         isTraditionalInput = settings.traditionalInput
         if (isTraditionalInput) {
@@ -762,6 +775,7 @@ class PureInputMethodService : InputMethodService() {
             return
         }
 
+        finalizePendingAsrDraft(finishHostComposing = false)
         exitEmojiSearchMode(showIdle = false)
         pendingVoiceForTranslate = false
         isCursorSelectMode = false
@@ -829,6 +843,19 @@ class PureInputMethodService : InputMethodService() {
             newSelEnd,
             isCursorSelectMode
         )
+        // 若语音二遍纠错下划线草稿期间用户手动点移光标或清空输入框，立即撤销待回填任务防止写错位置
+        if (pendingAsrDraft != null &&
+            candidatesStart == -1 &&
+            candidatesEnd == -1 &&
+            SystemClock.uptimeMillis() - lastAsrComposingSetMs > 120L
+        ) {
+            asrCorrectionGen.incrementAndGet()
+            pendingAsrDraft = null
+            lastAsrComposingSetMs = 0L
+            if (!voiceRecorder.isActive() && !isTranscribing) {
+                hideTransientStatus()
+            }
+        }
         // 若宿主输入框被外部清空或手动点移光标导致 composing 已被撤销，自动同步清空本地残留拼音防止卡死打不出字
         if (composingPinyin.isNotEmpty() &&
             candidatesStart == -1 &&
@@ -862,6 +889,7 @@ class PureInputMethodService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         stopDeleteRepeat()
         stopCursorRepeat()
+        finalizePendingAsrDraft(finishHostComposing = true)
         voiceRecorder.cancelAndWipe()
         exitEmojiSearchMode(showIdle = false)
         resetComposing(commitRaw = false)
@@ -918,7 +946,10 @@ class PureInputMethodService : InputMethodService() {
         }
         enqueueCloseAndShutdown(predictExecutor) { predictEngine.close() }
         enqueueCloseAndShutdown(auxExecutor) { translator.close() }
-        enqueueCloseAndShutdown(voiceExecutor) { asrEngine.release() }
+        enqueueCloseAndShutdown(voiceExecutor) {
+            asrEngine.release()
+            cscEngine.release()
+        }
 
         cachedPhrases = emptyList()
         cachedVaultClips = emptyList()
@@ -5835,6 +5866,7 @@ class PureInputMethodService : InputMethodService() {
         }
 
         val ic = currentInputConnection ?: return
+        finalizePendingAsrDraft(finishHostComposing = true)
         if (composingPinyin.isNotEmpty()) {
             if (repeatCount >= 10) {
                 composingPinyin.clear()
@@ -5989,6 +6021,7 @@ class PureInputMethodService : InputMethodService() {
             return
         }
 
+        finalizePendingAsrDraft(finishHostComposing = true)
         if (composingPinyin.isNotEmpty()) {
             resetComposing(commitRaw = true)
         }
@@ -6125,6 +6158,61 @@ class PureInputMethodService : InputMethodService() {
                 }
             }
 
+            val rawDraft = if (recRes.isSuccess) recRes.getOrNull().orEmpty() else ""
+            val doCsc = enableVoiceCscCorrection && rawDraft.length >= 2 && !isVoiceLocked
+            val doLiveUnderline = doCsc && voiceCscLiveUnderline && !(pendingVoiceForTranslate && activePanel == BodyPanel.TRANSLATE)
+
+            if (doLiveUnderline) {
+                val cscGen = asrCorrectionGen.incrementAndGet()
+                val draftOut = maybeConvertOutputText(rawDraft)
+                uiHandler.post {
+                    if (isServiceDestroyed || isVoiceLocked || asrCorrectionGen.get() != cscGen) return@post
+                    lastAsrComposingSetMs = SystemClock.uptimeMillis()
+                    pendingAsrDraft = draftOut
+                    currentInputConnection?.setComposingText(draftOut, 1)
+                    showTransientStatus("● 离线二遍纠错中...", currentTheme.statusPinyinText, showStopBtn = false)
+                    if (activePanel == BodyPanel.VOICE_PANEL) {
+                        voicePanelStatusText.text = "● 正在离线语义纠错..."
+                        voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusPinyinText))
+                    }
+                }
+
+                val corrected = cscEngine.correct(rawDraft, pinyinEngine, predictEngine)
+                val finalOut = maybeConvertOutputText(corrected)
+                val changed = corrected != rawDraft
+
+                uiHandler.post {
+                    isTranscribing = false
+                    pendingVoiceForTranslate = false
+                    updateVoicePanelControls()
+                    updateToolbarIconTints()
+                    if (!isServiceDestroyed && asrCorrectionGen.get() == cscGen && pendingAsrDraft != null && !isVoiceLocked) {
+                        pendingAsrDraft = null
+                        lastAsrComposingSetMs = 0L
+                        currentInputConnection?.commitText(finalOut, 1)
+                        lastCommittedWord = corrected.takeLast(minOf(4, corrected.length))
+                        hideTransientStatus()
+                        if (activePanel == BodyPanel.VOICE_PANEL) {
+                            voicePanelStatusText.text = if (changed) {
+                                "✓ 已纠错上屏（${finalOut.length}字）"
+                            } else {
+                                "✓ 已上屏（${finalOut.length}字），可直接继续点下面说下一句"
+                            }
+                            voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusNormalText))
+                        } else {
+                            showIdleStatusView()
+                        }
+                    }
+                    uiHandler.removeCallbacks(idleReleaseRunnable)
+                    uiHandler.postDelayed(idleReleaseRunnable, 180_000L)
+                }
+                return@safeExecute
+            }
+
+            // 静默模式（纠完一次性上屏）或纠错开关关闭 / 语音翻译场景
+            val finalRaw = if (doCsc) cscEngine.correct(rawDraft, pinyinEngine, predictEngine) else rawDraft
+            val cscChanged = doCsc && finalRaw != rawDraft
+
             uiHandler.post {
                 isTranscribing = false
                 val forTranslate = pendingVoiceForTranslate
@@ -6133,18 +6221,21 @@ class PureInputMethodService : InputMethodService() {
                 updateVoicePanelControls()
                 updateToolbarIconTints()
                 if (recRes.isSuccess) {
-                    val rawText = recRes.getOrNull().orEmpty()
-                    if (rawText.isNotEmpty() && !isVoiceLocked) {
+                    if (finalRaw.isNotEmpty() && !isVoiceLocked) {
                         if (forTranslate && activePanel == BodyPanel.TRANSLATE) {
-                            transSourceText = rawText
+                            transSourceText = finalRaw
                             transSourceCharLen = 0
                             runOfflineTranslationAsync()
                         } else {
-                            val outText = maybeConvertOutputText(rawText)
+                            val outText = maybeConvertOutputText(finalRaw)
                             currentInputConnection?.commitText(outText, 1)
-                            lastCommittedWord = rawText.takeLast(minOf(4, rawText.length))
+                            lastCommittedWord = finalRaw.takeLast(minOf(4, finalRaw.length))
                             if (activePanel == BodyPanel.VOICE_PANEL) {
-                                voicePanelStatusText.text = "✓ 已上屏（${outText.length}字），可直接继续点下面说下一句"
+                                voicePanelStatusText.text = if (cscChanged) {
+                                    "✓ 已纠错上屏（${outText.length}字）"
+                                } else {
+                                    "✓ 已上屏（${outText.length}字），可直接继续点下面说下一句"
+                                }
                                 voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusNormalText))
                             } else {
                                 showIdleStatusView()
@@ -6166,6 +6257,22 @@ class PureInputMethodService : InputMethodService() {
                 uiHandler.removeCallbacks(idleReleaseRunnable)
                 uiHandler.postDelayed(idleReleaseRunnable, 180_000L)
             }
+        }
+    }
+
+    /**
+     * 若离线语音二遍纠错的下划线草稿仍处于未定稿状态，立即定稿并作废在途纠错回调。
+     */
+    private fun finalizePendingAsrDraft(finishHostComposing: Boolean) {
+        if (pendingAsrDraft == null) return
+        asrCorrectionGen.incrementAndGet()
+        pendingAsrDraft = null
+        lastAsrComposingSetMs = 0L
+        if (finishHostComposing) {
+            currentInputConnection?.finishComposingText()
+        }
+        if (!voiceRecorder.isActive() && !isTranscribing) {
+            hideTransientStatus()
         }
     }
 
@@ -6482,6 +6589,7 @@ class PureInputMethodService : InputMethodService() {
      * 防止输错词或仅部分匹配时残留字母与标点冲突、或过期查库回调把字母弹回候选栏。
      */
     private fun flushComposingBeforePunctuation() {
+        finalizePendingAsrDraft(finishHostComposing = true)
         pinyinQueryGen.incrementAndGet()
         lastComposingSetMs = 0L
         if (composingPinyin.isEmpty()) return
@@ -6555,6 +6663,7 @@ class PureInputMethodService : InputMethodService() {
         }
 
         val ic = currentInputConnection ?: return
+        finalizePendingAsrDraft(finishHostComposing = true)
 
         if (isChineseMode && !isPasswordLocked && key.length == 1 && key[0] in 'a'..'z') {
             if (composingPinyin.length >= 32) {
@@ -6594,6 +6703,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun handleSpaceKey() {
+        finalizePendingAsrDraft(finishHostComposing = true)
         if (isEmojiSearchMode) {
             if (activeEmojiSearchResults.isNotEmpty()) {
                 commitEmojiAndRecord(activeEmojiSearchResults[0].emoji)
@@ -6634,6 +6744,7 @@ class PureInputMethodService : InputMethodService() {
     }
 
     private fun handleEnterKey() {
+        finalizePendingAsrDraft(finishHostComposing = true)
         if (isEmojiSearchMode) {
             exitEmojiSearchMode(showIdle = true)
             return

@@ -22,7 +22,11 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.net.Uri
+import com.local.pureime.asr.CscOnnxEngine
 import com.local.pureime.asr.SherpaSenseVoiceEngine
+import java.io.File
+import java.io.FileOutputStream
 import com.local.pureime.data.OfflineAssetExtractor
 import com.local.pureime.emoji.EmojiEngine
 import com.local.pureime.pinyin.PinyinEngine
@@ -37,6 +41,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_AUDIO_PERM = 1001
+        private const val REQ_IMPORT_CSC_ONNX = 1002
+        private const val REQ_IMPORT_CSC_VOCAB = 1003
     }
 
     private var currentTheme: KeyboardTheme = KeyboardTheme.ALL[0]
@@ -57,6 +63,8 @@ class MainActivity : Activity() {
     private lateinit var decoyGuardCheck: CheckBox
     private lateinit var autoStopCheck: CheckBox
     private lateinit var voiceReplaceCheck: CheckBox
+    private lateinit var voiceCscCheck: CheckBox
+    private lateinit var voiceCscUnderlineCheck: CheckBox
 
     private val sectionTitleViews = ArrayList<TextView>()
     private val themedEditTexts = ArrayList<EditText>()
@@ -83,7 +91,7 @@ class MainActivity : Activity() {
         scrollRoot.addView(root)
 
         titleView = TextView(this).apply {
-            text = "秒写输入法 · 离线全功能版 v1.0.35"
+            text = "秒写输入法 · 离线全功能版 v1.0.36"
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor(currentTheme.keyText))
@@ -288,6 +296,46 @@ class MainActivity : Activity() {
         }
         root.addView(voiceReplaceCheck)
 
+        voiceCscCheck = makeThemedCheckBox(
+            "启用离线语音二遍纠错（MacBERT4CSC ONNX + 音近 N-gram，纯本地零联网）",
+            settings.enableVoiceCscCorrection
+        ) { checked ->
+            val cur = CryptoStore.loadSettings(this@MainActivity)
+            CryptoStore.saveSettings(this@MainActivity, cur.copy(enableVoiceCscCorrection = checked))
+        }
+        root.addView(voiceCscCheck)
+
+        voiceCscUnderlineCheck = makeThemedCheckBox(
+            "纠错时先显示下划线初稿再原地变字（仿微信体验）",
+            settings.voiceCscLiveUnderline
+        ) { checked ->
+            val cur = CryptoStore.loadSettings(this@MainActivity)
+            CryptoStore.saveSettings(this@MainActivity, cur.copy(voiceCscLiveUnderline = checked))
+        }
+        root.addView(voiceCscUnderlineCheck)
+
+        val cscImportRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(4); bottomMargin = dp(4) }
+        }
+        cscImportRow.addView(makeActionButton("导入 .onnx", currentTheme.secondaryAccentBg, 1f) {
+            pickExternalCscFile(REQ_IMPORT_CSC_ONNX)
+        }.also { themedSecondaryButtons.add(it) })
+        cscImportRow.addView(makeActionButton("导入 vocab.txt", currentTheme.funcKeyBg, 1f) {
+            pickExternalCscFile(REQ_IMPORT_CSC_VOCAB)
+        }.also { themedNeutralButtons.add(it) })
+        cscImportRow.addView(makeActionButton("用内置模型", currentTheme.toolbarShredBg, 1f) {
+            val dir = File(filesDir, "csc")
+            File(dir, "custom_model.onnx").delete()
+            File(dir, "custom_vocab.txt").delete()
+            Toast.makeText(this, "已切回内置 MacBERT4CSC INT8 模型", Toast.LENGTH_SHORT).show()
+            inspectOfflineAssetsAsync()
+        }.also { themedDangerButtons.add(it) })
+        root.addView(cscImportRow)
+
         root.addView(sectionTitle("可选：手动语音词替换表（每行 旧词=新词）"))
         voiceReplaceInput = makeThemedEditText().apply {
             hint = "例如：\n讯飞=讯飞"
@@ -443,6 +491,8 @@ class MainActivity : Activity() {
         if (::decoyGuardCheck.isInitialized) decoyGuardCheck.isChecked = latestSettings.decoyClipboardGuard
         if (::autoStopCheck.isInitialized) autoStopCheck.isChecked = latestSettings.voiceAutoStopOnSilence
         if (::voiceReplaceCheck.isInitialized) voiceReplaceCheck.isChecked = latestSettings.enableVoiceReplaceRules
+        if (::voiceCscCheck.isInitialized) voiceCscCheck.isChecked = latestSettings.enableVoiceCscCorrection
+        if (::voiceCscUnderlineCheck.isInitialized) voiceCscUnderlineCheck.isChecked = latestSettings.voiceCscLiveUnderline
         isSyncingCheckBoxes = false
 
         val latestTheme = KeyboardTheme.byId(latestSettings.themeId)
@@ -594,6 +644,68 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun pickExternalCscFile(reqCode: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, reqCode)
+        } catch (_: Exception) {
+            Toast.makeText(this, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        val targetName = when (requestCode) {
+            REQ_IMPORT_CSC_ONNX -> "custom_model.onnx"
+            REQ_IMPORT_CSC_VOCAB -> "custom_vocab.txt"
+            else -> return
+        }
+        Toast.makeText(this, "正在导入外挂文件...", Toast.LENGTH_SHORT).show()
+        Thread {
+            try {
+                val outDir = File(filesDir, "csc")
+                outDir.mkdirs()
+                val tmp = File(outDir, "$targetName.tmp")
+                val target = File(outDir, targetName)
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(tmp).use { out ->
+                        inp.copyTo(out, bufferSize = 64 * 1024)
+                    }
+                } ?: throw IllegalStateException("无法读取所选文件")
+                if (tmp.length() < 1024L) {
+                    tmp.delete()
+                    throw IllegalStateException("文件过小，可能不是有效的模型或词表")
+                }
+                if (target.exists()) target.delete()
+                if (!tmp.renameTo(target)) {
+                    tmp.copyTo(target, overwrite = true)
+                    tmp.delete()
+                }
+                val mb = target.length() / (1024.0 * 1024.0)
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        String.format("已导入 %s (%.2f MB)，需同时具备 .onnx 与 vocab.txt 才会启用外挂", targetName, mb),
+                        Toast.LENGTH_LONG
+                    ).show()
+                    inspectOfflineAssetsAsync()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "导入失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
     private fun requestAudioPermission() {
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             Toast.makeText(this, "已拥有本地离线录音权限", Toast.LENGTH_SHORT).show()
@@ -627,6 +739,7 @@ class MainActivity : Activity() {
             val hasEmoji = OfflineAssetExtractor.assetExists(this, "emoji.db")
             val hasTrans = OfflineAssetExtractor.assetExists(this, "translate.db")
             val hasAsr = SherpaSenseVoiceEngine(this).isModelBundled()
+            val cscLabel = CscOnnxEngine(applicationContext).getActiveModelLabel()
 
             val pCount = if (hasPinyin) PinyinEngine(applicationContext).let { val n = it.countWords(); it.close(); n } else 0
             val bCount = if (hasPredict) PredictEngine(applicationContext).let { val n = it.countPairs(); it.close(); n } else 0
@@ -639,7 +752,8 @@ class MainActivity : Activity() {
                     appendLine("全中文词库：拼音/简拼 $pCount 词 | 下文联想 $bCount 条")
                     appendLine("全量表情库：$eCount 个表情（支持中文/拼音/英文离线检索）")
                     appendLine("离线翻译库：简繁OpenCC ${tStats.first} 条 | 中英整句 ${tStats.second} 条 | 词典 ${tStats.third} 条")
-                    append("离线语音：${if (hasAsr) "SenseVoice INT8 已内置" else "未内置"} | 加密剪贴库：$vaultCount 条")
+                    appendLine("离线语音：${if (hasAsr) "SenseVoice INT8 已内置" else "未内置"} | 加密剪贴库：$vaultCount 条")
+                    append("二遍纠错：$cscLabel")
                 }
             }
         }.start()
@@ -661,7 +775,7 @@ class MainActivity : Activity() {
             appendLine(if (!hasNetwork) "✓ 零网络权限：通过（物理断网，仅声明 ${perms.size} 项本地权限）" else "✗ 检测到网络权限")
             appendLine(if (!backupAllowed) "✓ allowBackup=false：通过（已禁止云备份与提取）" else "✗ allowBackup 未关闭")
             appendLine(if (audioGranted) "✓ 本地录音权限：已授权（离线语音就绪）" else "○ 本地录音权限：未授权（点“3.授录音权”开启语音）")
-            append("✓ 持久签名：与 v1.0.6~v1.0.34 一致，直接覆盖升级免卸载")
+            append("✓ 持久签名：与 v1.0.6~v1.0.35 一致，直接覆盖升级免卸载")
         }
     }
 
