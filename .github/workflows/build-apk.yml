@@ -74,7 +74,12 @@ jobs:
       - name: Fetch & Export Offline MacBERT4CSC INT8 ONNX Model + ORT Android AAR
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/fetch_csc.py
+        run: |
+          SHERPA_SHA_BEFORE=$(sha256sum app/libs/sherpa-onnx.aar | awk '{print $1}')
+          python3 scripts/fetch_csc.py
+          SHERPA_SHA_AFTER=$(sha256sum app/libs/sherpa-onnx.aar | awk '{print $1}')
+          test "$SHERPA_SHA_BEFORE" = "$SHERPA_SHA_AFTER" || (echo "ERROR: sherpa-onnx.aar was modified!" && exit 1)
+          echo "OK: sherpa-onnx.aar untouched (sha256=$SHERPA_SHA_AFTER)"
 
       - name: Verify Bundled CSC ONNX Model & Deduplicated Native Libraries
         run: |
@@ -116,6 +121,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MiaoxieIME-v1.0.36-arm64-apk
+          name: MiaoxieIME-v1.0.37-arm64-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error

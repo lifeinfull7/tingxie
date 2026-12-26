@@ -6134,7 +6134,7 @@ class PureInputMethodService : InputMethodService() {
                     pendingVoiceForTranslate = false
                     updateVoicePanelControls()
                     updateToolbarIconTints()
-                    flashStatus(msg, currentTheme.statusDangerText)
+                    flashStatus(msg, currentTheme.statusDangerText, durationMs = 6000L)
                     if (activePanel == BodyPanel.VOICE_PANEL) {
                         voicePanelStatusText.text = msg
                         voicePanelStatusText.setTextColor(Color.parseColor(currentTheme.statusDangerText))
@@ -6854,11 +6854,11 @@ class PureInputMethodService : InputMethodService() {
         updateVoicePanelControls()
     }
 
-    private fun flashStatus(msg: String, colorHex: String) {
+    private fun flashStatus(msg: String, colorHex: String, durationMs: Long = 1600L) {
         if (isEmojiSearchMode || !::transientStatusRow.isInitialized) return
         uiHandler.removeCallbacks(statusRestoreRunnable)
         showTransientStatus("● $msg", colorHex, showStopBtn = voiceRecorder.isActive())
-        uiHandler.postDelayed(statusRestoreRunnable, 1600L)
+        uiHandler.postDelayed(statusRestoreRunnable, durationMs)
     }
 
     // ==================== 21. UI 工厂方法 ====================

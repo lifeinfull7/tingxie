@@ -26,6 +26,10 @@ class SherpaSenseVoiceEngine(private val context: Context) {
     private var getResultMethod: Method? = null
     private var releaseMethod: Method? = null
 
+    @Volatile
+    var lastError: String? = null
+        private set
+
     private val tagRegex = Regex("<\\|[^|]+\\|>")
     private val cjkSpaceRegex = Regex("([\\u4e00-\\u9fff])\\s+([\\u4e00-\\u9fff])")
     private val dupPunctRegex = Regex("([，。！？；：,.!?;:])\\1+")
@@ -94,10 +98,17 @@ class SherpaSenseVoiceEngine(private val context: Context) {
                 it.name == "release" && it.parameterTypes.isEmpty()
             }
 
+            lastError = null
             Result.success(Unit)
         } catch (e: Throwable) {
-            val root = e.cause ?: e
-            Result.failure(RuntimeException("语音引擎初始化失败: ${root.javaClass.simpleName}: ${root.message}", root))
+            var root: Throwable = e
+            while (root.cause != null && root.cause !== root) {
+                root = root.cause!!
+            }
+            val detail = root.message?.takeIf { it.isNotBlank() } ?: e.message?.takeIf { it.isNotBlank() } ?: "无详细信息"
+            val errMsg = "语音引擎初始化失败: ${root.javaClass.simpleName}: $detail"
+            lastError = errMsg
+            Result.failure(RuntimeException(errMsg, root))
         }
     }
 

@@ -2,7 +2,7 @@
 """
 在 GitHub Actions 打包阶段自动准备离线语音二遍纠错小模型：
 1. 从 Maven Central 拉取与 app/libs/sherpa-onnx.aar 兼容的 onnxruntime-android AAR，
-   并自动去重 libonnxruntime.so 等重复原生库，确保合并打包零冲突、运行时 ABI 兼容。
+   始终保持 sherpa-onnx.aar 原封不动（杜绝替换 libonnxruntime.so 破坏 SenseVoice 语音引擎），仅从 onnxruntime-android.aar 剔除重复原生库。
 2. 从 HuggingFace 拉取公开中文拼写纠错模型 shibing624/macbert4csc-base-chinese，
    导出 ONNX (opset 14, dynamic_axes, dynamo=False) 并做动态 INT8 量化，
    生成 app/src/main/assets/csc/csc_model.int8.onnx 与 vocab.txt。
@@ -51,18 +51,28 @@ def detect_ort_version_in_so(so_bytes, so_path):
     except Exception:
         pass
 
+    vers_text = ""
+    try:
+        vers_text = subprocess.check_output(["readelf", "-V", so_path], text=True, stderr=subprocess.DEVNULL)
+        for line in vers_text.splitlines():
+            if "VERS_" in line:
+                print(f"[fetch_csc]   {line.strip()}")
+    except Exception:
+        pass
+
     candidates = {}
     for m in re.finditer(rb"libonnxruntime\.so\.(1\.\d{1,2}\.\d{1,2})", so_bytes):
         v = m.group(1).decode("ascii")
+        candidates[v] = candidates.get(v, 0) + 20
+    for m in re.finditer(r"VERS_(1\.\d{1,2}\.\d{1,2})", vers_text):
+        v = m.group(1)
+        candidates[v] = candidates.get(v, 0) + 15
+    for m in re.finditer(rb"onnxruntime[-_ /]v?(1\.(?:1[4-9]|2\d|3\d)\.\d{1,2})(?![\d.])", so_bytes, re.I):
+        v = m.group(1).decode("ascii")
         candidates[v] = candidates.get(v, 0) + 10
-    for m in re.finditer(rb"onnxruntime[^\x00]{0,40}?(1\.(?:1[4-9]|2\d|3\d)\.\d{1,2})", so_bytes, re.I):
-        v = m.group(1).decode("ascii")
-        candidates[v] = candidates.get(v, 0) + 5
-    for m in re.finditer(rb"\x00(1\.(?:1[4-9]|2\d|3\d)\.\d{1,2})\x00", so_bytes):
-        v = m.group(1).decode("ascii")
-        candidates[v] = candidates.get(v, 0) + 1
 
     if not candidates:
+        print("[fetch_csc] No high-confidence ORT version string found in sherpa-onnx libonnxruntime.so")
         return None
     ranked = sorted(candidates.items(), key=lambda kv: (kv[1], ver_tuple(kv[0])), reverse=True)
     print(f"[fetch_csc] Detected ORT version candidates in sherpa-onnx: {ranked[:5]}")
@@ -88,10 +98,49 @@ def choose_maven_ort_version(sherpa_ort_ver):
         if sherpa_ort_ver in versions:
             return sherpa_ort_ver
         target_t = ver_tuple(sherpa_ort_ver)
-        ge = [v for v in versions if ver_tuple(v) >= target_t]
-        if ge:
-            return ge[0]
-    return versions[-1]
+        # 严格优先 <= sherpa ORT 版本：保持 sherpa-onnx 自带 libonnxruntime.so 不动，
+        # 确保 libonnxruntime4j_jni.so 只请求 sherpa ORT 支持的 C API 版本
+        le = [v for v in versions if ver_tuple(v) <= target_t]
+        if le:
+            return le[-1]
+    # 无法可靠检测时回退到长期兼容的 1.17.1 基线（ORT C API 向后兼容更高版本 libonnxruntime.so）
+    if "1.17.1" in versions:
+        return "1.17.1"
+    v17 = [v for v in versions if v.startswith("1.17.")]
+    if v17:
+        return v17[-1]
+    return versions[0]
+
+
+def audit_ort_jni_symbols(sherpa_ort_so_path, ort_jni_so_path):
+    try:
+        ort_syms_out = subprocess.check_output(
+            ["readelf", "-Ws", "--dyn-syms", sherpa_ort_so_path], text=True, stderr=subprocess.DEVNULL
+        )
+        exported = set()
+        for line in ort_syms_out.splitlines():
+            parts = line.split()
+            if len(parts) >= 8 and parts[6] != "UND" and parts[4] in ("GLOBAL", "WEAK"):
+                sym = parts[7].split("@")[0]
+                if sym:
+                    exported.add(sym)
+
+        jni_syms_out = subprocess.check_output(
+            ["readelf", "-Ws", "--dyn-syms", ort_jni_so_path], text=True, stderr=subprocess.DEVNULL
+        )
+        missing_ort = []
+        for line in jni_syms_out.splitlines():
+            parts = line.split()
+            if len(parts) >= 8 and parts[6] == "UND":
+                sym = parts[7].split("@")[0]
+                if sym.startswith("Ort") and sym not in exported:
+                    missing_ort.append(sym)
+        if missing_ort:
+            print(f"[fetch_csc] WARN: libonnxruntime4j_jni.so needs Ort* symbols missing in sherpa libonnxruntime.so: {missing_ort}")
+        else:
+            print("[fetch_csc] Symbol audit OK: all Ort* symbols required by libonnxruntime4j_jni.so are exported by sherpa libonnxruntime.so.")
+    except Exception as e:
+        print(f"[fetch_csc] Symbol audit skipped ({e})")
 
 
 def rewrite_aar_excluding(aar_path, excluded_entries):
@@ -168,32 +217,28 @@ def fetch_and_dedup_ort_aar():
                 ):
                     assert req_cls in classes, f"Missing {req_cls} in onnxruntime-android.aar!"
 
+    # 铁律：永远不修改 app/libs/sherpa-onnx.aar，始终保留其自带的 libonnxruntime.so！
+    # 这样 SenseVoice 离线语音引擎与 v1.0.35 完全一致，杜绝任何替换 SO 引发的初始化失败。
     overlap_sos = sorted(sherpa_sos & ort_sos)
     if overlap_sos:
         print(f"[fetch_csc] Overlapping native libs detected: {overlap_sos}")
-        keep_ort_from_maven = True
-        if sherpa_ort_ver and ver_tuple(chosen_ver) < ver_tuple(sherpa_ort_ver):
-            keep_ort_from_maven = False
-            print(
-                f"[fetch_csc] sherpa-onnx ORT ({sherpa_ort_ver}) is newer than Maven ({chosen_ver}); "
-                "keeping sherpa-onnx libonnxruntime.so for backwards API compatibility."
-            )
+        print("[fetch_csc] Keeping sherpa-onnx.aar 100% untouched; removing overlaps from onnxruntime-android.aar only.")
+        rewrite_aar_excluding(ort_aar, set(overlap_sos))
 
-        drop_from_sherpa = set()
-        drop_from_ort = set()
-        for entry in overlap_sos:
-            if entry.endswith("/libonnxruntime.so"):
-                if keep_ort_from_maven:
-                    drop_from_sherpa.add(entry)
-                else:
-                    drop_from_ort.add(entry)
-            else:
-                drop_from_ort.add(entry)
-
-        if drop_from_sherpa:
-            rewrite_aar_excluding(sherpa_aar, drop_from_sherpa)
-        if drop_from_ort:
-            rewrite_aar_excluding(ort_aar, drop_from_ort)
+    # 诊断：核对 libonnxruntime4j_jni.so 的 Ort* 符号是否全部由 sherpa 自带的 libonnxruntime.so 导出
+    if os.path.exists(sherpa_aar):
+        with tempfile.TemporaryDirectory() as td:
+            with zipfile.ZipFile(sherpa_aar, "r") as zf_s, zipfile.ZipFile(ort_aar, "r") as zf_o:
+                s_entry = "jni/arm64-v8a/libonnxruntime.so"
+                o_entry = "jni/arm64-v8a/libonnxruntime4j_jni.so"
+                if s_entry in zf_s.namelist() and o_entry in zf_o.namelist():
+                    p_s = os.path.join(td, "sherpa_libonnxruntime.so")
+                    p_o = os.path.join(td, "libonnxruntime4j_jni.so")
+                    with open(p_s, "wb") as fs:
+                        fs.write(zf_s.read(s_entry))
+                    with open(p_o, "wb") as fo:
+                        fo.write(zf_o.read(o_entry))
+                    audit_ort_jni_symbols(p_s, p_o)
 
     seen_so = {}
     seen_cls = {}
